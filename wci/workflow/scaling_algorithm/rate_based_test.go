@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	computeprovider "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+	"go.temporal.io/auto-scaled-workers/wci/compute"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 )
 
@@ -259,7 +259,7 @@ func TestRateBasedValidateConfig(t *testing.T) {
 
 func TestRateBasedCompatibleLaunchStrategies(t *testing.T) {
 	a := newRateBased()
-	assert.Equal(t, []computeprovider.LaunchStrategy{computeprovider.LaunchStrategyWorkerSet}, a.CompatibleLaunchStrategies())
+	assert.Equal(t, []compute.LaunchStrategy{compute.LaunchStrategyWorkerSet}, a.CompatibleLaunchStrategies())
 }
 
 func TestRateBasedDefaultRegistration(t *testing.T) {
@@ -290,6 +290,15 @@ func TestRateBasedProcessTaskAdd(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, resp.Actions)
 		assert.NotContains(t, resp.Status, stateRateBasedLastNoSyncMatchTimestamp)
+	})
+
+	t.Run("no-sync stamps time from the injected clock", func(t *testing.T) {
+		fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+		clockCtx := WithClock(ctx, func() time.Time { return fixed })
+		event := iface.SignalTaskAddRequest{IsSyncMatch: false, NoSyncMatchSignalsSinceLast: 1}
+		resp, err := a.ProcessTaskAdd(clockCtx, iface.ScalingAlgorithmConfig{}, nil, event)
+		require.NoError(t, err)
+		assert.Equal(t, fixed.UnixMilli(), resp.Status[stateRateBasedLastNoSyncMatchTimestamp])
 	})
 
 	t.Run("no-sync scales up without capacity update", func(t *testing.T) {
