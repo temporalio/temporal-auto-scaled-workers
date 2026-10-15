@@ -49,6 +49,7 @@ type (
 		namespace             *namespace.Namespace
 		workflowserviceClient workflowservice.WorkflowServiceClient
 		staticConfig          *client.StaticConfig
+		migrationClient       MigrationClient // nil without CHASM
 	}
 
 	// RequestContext aliases the compute-provider request context so activity
@@ -176,13 +177,81 @@ func NewActivities(
 	dc *dynamicconfig.Collection,
 	workflowserviceClient workflowservice.WorkflowServiceClient,
 	staticConfig *client.StaticConfig,
+	migrationClient MigrationClient,
 ) *Activities {
 	return &Activities{
 		dc:                    dc,
 		namespace:             namespace,
 		workflowserviceClient: workflowserviceClient,
 		staticConfig:          staticConfig,
+		migrationClient:       migrationClient,
 	}
+}
+
+// chasmMigrationGateOpen is read through a MutableSideEffect, so it may consult dynamic config.
+// A manual migration skips the rollout gate but still needs routing.
+func (a *Activities) chasmMigrationGateOpen(deploymentName, buildID string, manual bool) bool {
+	if !a.chasmRoutingEnabled() {
+		return false
+	}
+	ns := a.namespace.Name().String()
+	if manual {
+		return true
+	}
+	// Guards high-traffic namespaces against cell-wide migration settings.
+	if client.WorkerControllerCHASMMigrationManualOnly.Get(a.dc)(ns) || !client.WorkerControllerCHASMMigrationEnabled.Get(a.dc)(ns) {
+		return false
+	}
+	// Rollout key: do not change while a rollout is in progress.
+	return dynamicconfig.RolloutAccepts([]byte(deploymentName+"\x00"+buildID), client.WorkerControllerCHASMMigrationRolloutPercent.Get(a.dc)(ns))
+}
+
+// chasmRoutingEnabled: without routing, clients could not reach a migrated WCI and an update would
+// recreate it as a workflow.
+func (a *Activities) chasmRoutingEnabled() bool {
+	if a.migrationClient == nil || a.dc == nil || a.namespace == nil {
+		return false
+	}
+	return client.WorkerControllerCHASMRoutingEnabled.Get(a.dc)(a.namespace.Name().String())
+}
+
+// CHASMMigrationRequest carries one step of the two-phase handover to CHASM.
+type CHASMMigrationRequest struct {
+	Args            *iface.WorkerControllerInstanceWorkflowArgs `json:"args"`
+	Token           string                                      `json:"token"`
+	PendingTaskAdds []*iface.SignalTaskAddRequest               `json:"pending_task_adds,omitempty"`
+}
+
+// PrepareCHASMMigration creates the pending CHASM WCI; false means stay a workflow.
+func (a *Activities) PrepareCHASMMigration(ctx context.Context, req *CHASMMigrationRequest) (bool, error) {
+	if a.migrationClient == nil {
+		return false, nil
+	}
+	expireTime := time.Now().Add(client.WorkerControllerCHASMMigrationPendingTTL.Get(a.dc)())
+	err := a.migrationClient.CreateFromWorkflowState(ctx, req.Args, req.Token, expireTime)
+	if stderrors.Is(err, client.ErrProviderNotSupportedOnCHASM) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ActivateCHASMMigration commits; false means the target is gone, so the workflow keeps the WCI.
+func (a *Activities) ActivateCHASMMigration(ctx context.Context, req *CHASMMigrationRequest) (bool, error) {
+	if a.migrationClient == nil {
+		return false, nil
+	}
+	err := a.migrationClient.ActivateMigration(ctx, req.Args, req.Token, req.PendingTaskAdds)
+	if stderrors.Is(err, client.ErrMigrationAborted) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (a *Activities) AbortCHASMMigration(ctx context.Context, req *CHASMMigrationRequest) error {
+	if a.migrationClient == nil {
+		return nil
+	}
+	return a.migrationClient.AbortMigration(ctx, req.Args, req.Token)
 }
 
 // workerControllerEnabled checks whether the Worker Controller Instance (WCI) feature is enabled for the current

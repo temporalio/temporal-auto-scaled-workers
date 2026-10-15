@@ -169,6 +169,10 @@ func (th *taskHookImpl) processVersionTaskAdd(ctx context.Context, event *hooks.
 	if errors.As(err, &notFound) {
 		return
 	}
+	// Mid-migration to the workflow backend; the next poll covers the dropped signal.
+	if errors.Is(err, ErrMigrationPending) {
+		return
+	}
 	th.recordSignalError(th.metricsHandler, err, "Failed to signal task add event", workflowID)
 }
 

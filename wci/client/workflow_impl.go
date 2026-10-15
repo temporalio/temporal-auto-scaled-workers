@@ -11,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -174,6 +175,32 @@ func (d *workflowClient) UpdateWorkerControllerInstance(
 	identity string,
 	upsertScalingGroups map[string]iface.ScalingGroupSpecUpdate,
 	removeScalingGroups []string,
+) (*iface.UpdateWorkerControllerInstanceResponse, error) {
+	return d.updateWorkerControllerInstance(ctx, namespaceEntry, version, conflictToken, identity, upsertScalingGroups, removeScalingGroups, true)
+}
+
+// updateRunningWorkerControllerInstance never starts a run: NotFound if none is running.
+func (d *workflowClient) updateRunningWorkerControllerInstance(
+	ctx context.Context,
+	namespaceEntry *namespace.Namespace,
+	version *deploymentpb.WorkerDeploymentVersion,
+	conflictToken []byte,
+	identity string,
+	upsertScalingGroups map[string]iface.ScalingGroupSpecUpdate,
+	removeScalingGroups []string,
+) (*iface.UpdateWorkerControllerInstanceResponse, error) {
+	return d.updateWorkerControllerInstance(ctx, namespaceEntry, version, conflictToken, identity, upsertScalingGroups, removeScalingGroups, false)
+}
+
+func (d *workflowClient) updateWorkerControllerInstance(
+	ctx context.Context,
+	namespaceEntry *namespace.Namespace,
+	version *deploymentpb.WorkerDeploymentVersion,
+	conflictToken []byte,
+	identity string,
+	upsertScalingGroups map[string]iface.ScalingGroupSpecUpdate,
+	removeScalingGroups []string,
+	start bool,
 ) (_ *iface.UpdateWorkerControllerInstanceResponse, retErr error) {
 	//revive:disable-next-line:defer
 	defer d.convertAndRecordError("UpdateWorkerControllerInstance", version, &retErr, namespaceEntry.Name(), identity)()
@@ -188,8 +215,10 @@ func (d *workflowClient) UpdateWorkerControllerInstance(
 	if err := d.checkWorkerControllerEnabled(ctx, namespaceEntry); err != nil {
 		return nil, err
 	}
-	if err := d.checkInstanceCount(ctx, namespaceEntry, version); err != nil {
-		return nil, err
+	if start {
+		if err := d.checkInstanceCount(ctx, namespaceEntry, version); err != nil {
+			return nil, err
+		}
 	}
 
 	requestID := uuid.NewString()
@@ -208,24 +237,40 @@ func (d *workflowClient) UpdateWorkerControllerInstance(
 		BuildId:        version.BuildId,
 	}
 
-	outcome, err := updateWorkflowWithStart(
-		ctx,
-		d.historyClient,
-		namespaceEntry,
-		d.controllerTaskQueueName,
-		iface.WorkerControllerInstanceWorkflowType,
-		workflowID,
-		startInput,
-		iface.UpdateWorkerControllerInstance,
-		updateReq,
-		identity,
-		requestID,
-	)
+	var outcome *updatepb.Outcome
+	var err error
+	if start {
+		outcome, err = updateWorkflowWithStart(
+			ctx,
+			d.historyClient,
+			namespaceEntry,
+			d.controllerTaskQueueName,
+			iface.WorkerControllerInstanceWorkflowType,
+			workflowID,
+			startInput,
+			iface.UpdateWorkerControllerInstance,
+			updateReq,
+			identity,
+			requestID,
+		)
+	} else {
+		var updatePayload *commonpb.Payloads
+		if updatePayload, err = sdk.PreferProtoDataConverter.ToPayloads(updateReq); err != nil {
+			return nil, err
+		}
+		outcome, err = updateWorkflow(ctx, d.historyClient, namespaceEntry, workflowID, &updatepb.Request{
+			Input: &updatepb.Input{Name: iface.UpdateWorkerControllerInstance, Args: updatePayload},
+			Meta:  &updatepb.Meta{UpdateId: requestID, Identity: identity},
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	if failure := outcome.GetFailure(); failure != nil {
+		if err := migrationPendingError(failure); err != nil {
+			return nil, err
+		}
 		if appFailureInfo := failure.GetApplicationFailureInfo(); appFailureInfo != nil {
 			if appFailureInfo.Type == "InvalidArgument" {
 				return nil, serviceerror.NewInvalidArgument(failure.Message)
@@ -279,6 +324,9 @@ func (d *workflowClient) ValidateWorkerControllerInstanceSpec(
 			}
 		} else if outcome != nil {
 			if failure := outcome.GetFailure(); failure != nil {
+				if err := migrationPendingError(failure); err != nil {
+					return err
+				}
 				return serviceerror.NewInvalidArgument(failure.Message)
 			}
 			return nil
@@ -358,9 +406,49 @@ func (d *workflowClient) DeleteWorkerControllerInstance(
 	}
 
 	if failure := outcome.GetFailure(); failure != nil {
+		if err := migrationPendingError(failure); err != nil {
+			return err
+		}
 		return serviceerror.NewInternal(failure.Message)
 	}
 	return nil
+}
+
+// RequestMigrationToCHASM asks a WCI workflow to hand over to CHASM at the continue-as-new it forces.
+// It returns once the request is accepted; NotFound means no workflow runs the WCI (e.g. already on CHASM).
+func RequestMigrationToCHASM(
+	ctx context.Context,
+	historyClient historyservice.HistoryServiceClient,
+	namespaceEntry *namespace.Namespace,
+	version *deploymentpb.WorkerDeploymentVersion,
+	identity string,
+) error {
+	args, err := sdk.PreferProtoDataConverter.ToPayloads(&iface.MigrateToCHASMRequest{Identity: identity})
+	if err != nil {
+		return err
+	}
+	outcome, err := updateWorkflow(ctx, historyClient, namespaceEntry, GenerateWorkerControllerInstanceWorkflowID(version), &updatepb.Request{
+		Input: &updatepb.Input{Name: iface.UpdateMigrateToCHASM, Args: args},
+		Meta:  &updatepb.Meta{UpdateId: uuid.NewString(), Identity: identity},
+	})
+	if err != nil {
+		return err
+	}
+	if failure := outcome.GetFailure(); failure != nil {
+		if err := migrationPendingError(failure); err != nil {
+			return err
+		}
+		return serviceerror.NewInternal(failure.GetMessage())
+	}
+	return nil
+}
+
+// migrationPendingError maps a frozen workflow's rejection onto the retryable sentinel.
+func migrationPendingError(failure *failurepb.Failure) error {
+	if failure.GetApplicationFailureInfo().GetType() != iface.ErrMigrationPending {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrMigrationPending, serviceerror.NewUnavailable(failure.GetMessage()))
 }
 
 func (d *workflowClient) SignalTaskAddEvent(

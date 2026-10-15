@@ -35,6 +35,11 @@ const (
 	UpdateWorkerControllerInstance       = "update-worker-controller-instance"
 	DeleteWorkerControllerInstance       = "delete-worker-controller-instance"
 	ValidateWorkerControllerInstanceSpec = "validate-spec"
+	// Sent by CHASM to a workflow it started pending (CHASM → workflow migration).
+	UpdateActivateMigration = "activate-migration"
+	UpdateAbortMigration    = "abort-migration"
+	// Operator-requested workflow → CHASM handover; bypasses the migration rollout gate.
+	UpdateMigrateToCHASM = "migrate-to-chasm"
 
 	// Signals
 	SignalTaskAdd = "task-add-signal"
@@ -42,6 +47,7 @@ const (
 	// Errors
 	ErrInstanceDeleted    = "worker deployment deleted" // returned in the race condition that the deployment is deleted but the workflow is not yet closed.
 	ErrLongHistory        = "errLongHistory"            // update is not accepted until CaN happens. client should retry
+	ErrMigrationPending   = "errMigrationPending"       // frozen while handing over to CHASM. client should retry
 	ErrFailedPrecondition = "FailedPrecondition"
 
 	// ValidationResult values
@@ -81,6 +87,12 @@ type (
 		// Session is set only for session WCIs. A nil value means this is a version WCI.
 		// It is carried through continue-as-new together with State.
 		Session *WorkerControllerInstanceSessionArgs `json:"session,omitempty"`
+		// Set only by CHASM → workflow migration: the run stays inert until activated.
+		PendingMigration *PendingMigration `json:"pending_migration,omitempty"`
+		// The CHASM → workflow activation this chain took; carried across CaN so a retried activation stays accepted.
+		ActivatedMigrationToken string `json:"activated_migration_token,omitempty"`
+		// Highest CHASM-queued task-add this chain applied; carried with ActivatedMigrationToken.
+		AppliedCHASMTaskAddSeq int64 `json:"applied_chasm_task_add_seq,omitempty"`
 	}
 
 	// WorkerControllerInstanceSessionArgs identifies the session a session WCI scales. The
@@ -94,6 +106,22 @@ type (
 		// SessionNormalQueue is the normal task queue name the session sticky queue belongs to.
 		// Describing the sticky queue needs it. Optional: empty when sent by an older hook.
 		SessionNormalQueue string `json:"session_normal_queue,omitempty"`
+	}
+
+	PendingMigration struct {
+		Token      string                 `json:"token"`
+		ExpireTime *timestamppb.Timestamp `json:"expire_time"`
+	}
+
+	MigrationTokenRequest struct {
+		Token string `json:"token"`
+		// activate-migration only: task-adds CHASM queued while migrating, numbered from FirstTaskAddSeq.
+		TaskAdds        []*SignalTaskAddRequest `json:"task_adds,omitempty"`
+		FirstTaskAddSeq int64                   `json:"first_task_add_seq,omitempty"`
+	}
+
+	MigrateToCHASMRequest struct {
+		Identity string `json:"identity,omitempty"`
 	}
 
 	WorkerControllerInstanceLocalState struct {

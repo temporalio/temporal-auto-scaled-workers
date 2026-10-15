@@ -3,6 +3,7 @@ package workflow
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -28,6 +29,9 @@ const (
 	InvokeWorkerActivityTimeout                  = 2 * time.Minute
 	UpdateWorkerSetSizeActivityTimeout           = 2 * time.Minute
 	RegisterTaskQueuesViaWorkersActivityTimeout  = 30 * time.Second
+	MigrateToCHASMActivityTimeout                = 15 * time.Second
+
+	maxActivateMigrationBackoff = time.Minute
 
 	periodicValidationInterval = 6 * time.Hour
 
@@ -49,6 +53,9 @@ const (
 
 	// workerSetTargetCheck: specs where two groups resize the same worker set are rejected.
 	workerSetTargetCheckPatch = "workerSetTargetCheck"
+
+	// forwardTaskAdds: after activating CHASM, task-adds that reach the run before it returns are forwarded.
+	forwardTaskAddsPatch = "forwardTaskAdds"
 )
 
 type WorkerControllerInstanceWorkflowVersion int64
@@ -76,6 +83,9 @@ const (
 	// Skip most mutating operations on the version workflow if
 	// workercontroller.enabled is false in the dynamic config.
 	CheckWorkerControllerEnabledVersion
+
+	// At the CaN boundary, hand the WCI to CHASM when the migration gate is open.
+	MigrateToCHASMVersion
 )
 
 type (
@@ -94,7 +104,12 @@ type (
 		metrics sdkclient.MetricsHandler
 		lock    workflow.Mutex
 
-		deleteInstance                   bool
+		deleteInstance bool
+		// migrating freezes the run while it hands over to CHASM: updates are rejected, nothing scales.
+		migrating bool
+		// manualMigration: an operator asked to hand over at this run's CaN. Run-scoped, so a declined
+		// or failed handover is not retried.
+		manualMigration                  bool
 		unsafeWorkerControllerEnabled    func() bool
 		unsafeMaxVersion                 func() int
 		unsafePeriodicValidationInterval func() time.Duration
@@ -171,6 +186,15 @@ func Workflow(
 func (d *WorkflowRunner) run(ctx workflow.Context) error {
 	var err error
 
+	if d.PendingMigration != nil {
+		activated, err := d.awaitMigrationActivation(ctx)
+		if err != nil || !activated {
+			return err
+		}
+	} else if err := d.acceptRetriedActivation(ctx); err != nil {
+		return err
+	}
+
 	// Create a Context to use for periodic background tasks.
 	// This allows us to cancel these tasks when the WCI is deleted.
 	timerCtx, cancelTimerTasks := workflow.WithCancel(ctx)
@@ -225,6 +249,9 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 		return err
 	}
 	if err = workflow.SetUpdateHandlerWithOptions(ctx, iface.ValidateWorkerControllerInstanceSpec, d.handleValidateSpec, workflow.UpdateHandlerOptions{Validator: d.validateValidateSpec}); err != nil {
+		return err
+	}
+	if err = workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateMigrateToCHASM, d.handleMigrateToCHASM, workflow.UpdateHandlerOptions{Validator: d.validateMigrateToCHASM}); err != nil {
 		return err
 	}
 
@@ -346,13 +373,238 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 	// we pass the current state as input to the next workflow execution, resulting in a new
 	// workflow history with just two initial events. This minimizes the risk of NDE (Non-Deterministic Execution)
 	// errors during server rollbacks.
-	if !d.limitPendingTaskAddSignals {
-		d.drainPendingTaskAddSignals()
-	} else {
-		d.drainTaskAddSignalChannelToQueue()
+	d.drainTaskAddSignalsForCaN()
+
+	if d.migrateToCHASM(ctx) {
+		return nil
 	}
+	// Task-adds signalled during a failed handover's local activities are still on the channel.
+	d.drainTaskAddSignalsForCaN()
 
 	return workflow.NewContinueAsNewError(ctx, iface.WorkerControllerInstanceWorkflowType, d.WorkerControllerInstanceWorkflowArgs)
+}
+
+// migrateToCHASM hands the WCI to CHASM with a two-phase commit and reports whether CHASM now owns it.
+// The run stays frozen throughout; CHASM is pending, inert and invisible until activated.
+func (d *WorkflowRunner) migrateToCHASM(ctx workflow.Context) bool {
+	// Session WCIs aren't supported on CHASM.
+	if d.IsSession() {
+		return false
+	}
+	if !d.hasMinVersion(MigrateToCHASMVersion) || !d.chasmMigrationGateOpen(ctx, "chasmMigrationGate") {
+		return false
+	}
+	d.migrating = true
+	outcome := d.handOverToCHASM(ctx, workflow.GetInfo(ctx).WorkflowExecution.RunID)
+	d.migrating = outcome == migrationOutcomeMigrated
+	d.metrics.WithTags(map[string]string{wcimetrics.MigrationOutcomeTagName: outcome}).Counter(wcimetrics.CHASMMigrationCount.Name()).Inc(1)
+	return d.migrating
+}
+
+const (
+	migrationOutcomeMigrated    = "migrated"
+	migrationOutcomeFailed      = "failed"
+	migrationOutcomeUnsupported = "unsupported"
+	migrationOutcomeAborted     = "aborted"
+)
+
+func (d *WorkflowRunner) handOverToCHASM(ctx workflow.Context, token string) string {
+	laCtx := workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{StartToCloseTimeout: MigrateToCHASMActivityTimeout, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	req := func() *CHASMMigrationRequest {
+		return &CHASMMigrationRequest{Args: d.WorkerControllerInstanceWorkflowArgs, Token: token, PendingTaskAdds: d.State.PendingTaskAddSignals}
+	}
+
+	var prepared bool
+	if err := workflow.ExecuteLocalActivity(laCtx, d.a.PrepareCHASMMigration, req()).Get(ctx, &prepared); err != nil {
+		// Nothing is live on CHASM before activation, so an ambiguous prepare is safe to abort.
+		d.logger.Warn("Failed to prepare CHASM migration, staying a workflow", "error", err)
+		d.abortCHASMMigration(laCtx, req())
+		return migrationOutcomeFailed
+	}
+	if !prepared {
+		return migrationOutcomeUnsupported
+	}
+	if !d.chasmMigrationGateOpen(ctx, "chasmMigrationGateCommit") {
+		d.abortCHASMMigration(laCtx, req())
+		return migrationOutcomeAborted
+	}
+
+	// Commit point: CHASM may be live after any attempt, so only a definitive answer ends the loop,
+	// even if the run is cancelled.
+	commitCtx, _ := workflow.NewDisconnectedContext(ctx)
+	commitLACtx := workflow.WithLocalActivityOptions(commitCtx, workflow.GetLocalActivityOptions(laCtx))
+	for backoff := time.Second; ; backoff = min(2*backoff, maxActivateMigrationBackoff) {
+		d.drainTaskAddSignalsForCaN()
+		var activated bool
+		err := workflow.ExecuteLocalActivity(commitLACtx, d.a.ActivateCHASMMigration, req()).Get(commitCtx, &activated)
+		if err == nil {
+			if activated {
+				d.forwardTaskAdds(commitCtx, commitLACtx, req)
+				return migrationOutcomeMigrated
+			}
+			return migrationOutcomeAborted
+		}
+		d.logger.Warn("Ambiguous CHASM migration activation, retrying", "error", err)
+		if err := workflow.Sleep(commitCtx, backoff); err != nil {
+			d.logger.Warn("Activation retry interrupted", "error", err)
+		}
+	}
+}
+
+// forwardTaskAdds re-sends the queue through activation until a drain finds nothing new; CHASM applies
+// only entries past those it has. The run can't complete past an unread signal, so the last drain sees all.
+func (d *WorkflowRunner) forwardTaskAdds(ctx, laCtx workflow.Context, req func() *CHASMMigrationRequest) {
+	if workflow.GetVersion(ctx, forwardTaskAddsPatch, workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+		return
+	}
+	backoff := time.Second
+	for {
+		sent := len(d.State.PendingTaskAddSignals)
+		d.drainTaskAddSignalsForCaN()
+		if len(d.State.PendingTaskAddSignals) == sent {
+			return
+		}
+		for {
+			var activated bool
+			err := workflow.ExecuteLocalActivity(laCtx, d.a.ActivateCHASMMigration, req()).Get(ctx, &activated)
+			if err == nil {
+				if !activated {
+					return
+				}
+				break
+			}
+			d.logger.Warn("Failed to forward task-adds to CHASM, retrying", "error", err)
+			if err := workflow.Sleep(ctx, backoff); err != nil {
+				d.logger.Warn("Forward retry interrupted", "error", err)
+			}
+			backoff = min(2*backoff, maxActivateMigrationBackoff)
+		}
+	}
+}
+
+func (d *WorkflowRunner) abortCHASMMigration(laCtx workflow.Context, req *CHASMMigrationRequest) {
+	// Best effort: the pending target also expires on its own.
+	if err := workflow.ExecuteLocalActivity(laCtx, d.a.AbortCHASMMigration, req).Get(laCtx, nil); err != nil {
+		d.logger.Warn("Failed to abort CHASM migration; the target expires on its own", "error", err)
+	}
+}
+
+func (d *WorkflowRunner) chasmMigrationGateOpen(ctx workflow.Context, id string) bool {
+	var open bool
+	err := workflow.MutableSideEffect(ctx, id,
+		func(_ workflow.Context) any {
+			return d.a.chasmMigrationGateOpen(d.DeploymentName, d.BuildId, d.manualMigration)
+		},
+		func(a, b any) bool { return a == b }).
+		Get(&open)
+	return err == nil && open
+}
+
+func (d *WorkflowRunner) validateMigrateToCHASM(_ *iface.MigrateToCHASMRequest) error {
+	if err := d.ensureNotDeleted(); err != nil {
+		return err
+	}
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
+	if !d.hasMinVersion(MigrateToCHASMVersion) {
+		return temporal.NewApplicationError("workflow version does not support migration to CHASM", iface.ErrFailedPrecondition)
+	}
+	if d.IsSession() {
+		return temporal.NewApplicationError("session worker controller instances can't migrate to CHASM", iface.ErrFailedPrecondition)
+	}
+	// Advisory: the gate re-checks routing at prepare and commit.
+	if !d.a.chasmRoutingEnabled() {
+		return temporal.NewApplicationError("CHASM routing is disabled for this namespace", iface.ErrFailedPrecondition)
+	}
+	return nil
+}
+
+// handleMigrateToCHASM returns once accepted; the handover runs at the CaN it forces.
+func (d *WorkflowRunner) handleMigrateToCHASM(_ workflow.Context, _ *iface.MigrateToCHASMRequest) error {
+	d.manualMigration = true
+	d.forceCAN = true
+	return nil
+}
+
+// awaitMigrationActivation keeps a run started by CHASM → workflow migration inert until CHASM commits.
+func (d *WorkflowRunner) awaitMigrationActivation(ctx workflow.Context) (bool, error) {
+	pending := d.PendingMigration
+	var activated, aborted bool
+	validate := func(req *iface.MigrationTokenRequest) error {
+		if req == nil || req.Token != pending.Token {
+			return temporal.NewApplicationError("migration token mismatch", iface.ErrFailedPrecondition)
+		}
+		if aborted {
+			return temporal.NewApplicationError("migration aborted", iface.ErrFailedPrecondition)
+		}
+		return nil
+	}
+	// Stays registered after activation, so CHASM's later forwards land here too.
+	if err := workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateActivateMigration, func(_ workflow.Context, req *iface.MigrationTokenRequest) error {
+		activated = true
+		d.applyCHASMTaskAdds(req)
+		return nil
+	}, workflow.UpdateHandlerOptions{Validator: validate}); err != nil {
+		return false, err
+	}
+	if err := workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateAbortMigration, func(_ workflow.Context, _ *iface.MigrationTokenRequest) error {
+		aborted = true
+		return nil
+	}, workflow.UpdateHandlerOptions{Validator: func(req *iface.MigrationTokenRequest) error {
+		if err := validate(req); err != nil {
+			return err
+		}
+		if activated {
+			return temporal.NewApplicationError("migration already activated", iface.ErrFailedPrecondition)
+		}
+		return nil
+	}}); err != nil {
+		return false, err
+	}
+
+	timeout := max(pending.ExpireTime.AsTime().Sub(workflow.Now(ctx)), 0)
+	if _, err := workflow.AwaitWithTimeout(ctx, timeout, func() bool { return activated || aborted }); err != nil {
+		return false, err
+	}
+	// Re-read the flag: an activation accepted in the same task as the expiry must still win.
+	if !activated {
+		d.logger.Info("Pending migration not activated; completing", "aborted", aborted)
+		return false, nil
+	}
+	d.PendingMigration = nil
+	d.ActivatedMigrationToken = pending.Token
+	return true, nil
+}
+
+// applyCHASMTaskAdds queues the task-adds CHASM held while migrating, skipping those already applied.
+func (d *WorkflowRunner) applyCHASMTaskAdds(req *iface.MigrationTokenRequest) {
+	if req.FirstTaskAddSeq <= 0 {
+		return
+	}
+	for i, taskAdd := range req.TaskAdds {
+		if seq := req.FirstTaskAddSeq + int64(i); seq > d.AppliedCHASMTaskAddSeq {
+			d.AppliedCHASMTaskAddSeq = seq
+			d.queueTaskAddSignal(taskAdd)
+		}
+	}
+}
+
+// acceptRetriedActivation answers an activation retried after this chain continued as new: CHASM's
+// task may not have seen the first answer, and a rejection would make it resume next to this run.
+func (d *WorkflowRunner) acceptRetriedActivation(ctx workflow.Context) error {
+	if d.ActivatedMigrationToken == "" {
+		return nil
+	}
+	return workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateActivateMigration, func(_ workflow.Context, req *iface.MigrationTokenRequest) error {
+		d.applyCHASMTaskAdds(req)
+		return nil
+	}, workflow.UpdateHandlerOptions{Validator: func(req *iface.MigrationTokenRequest) error {
+		if req == nil || req.Token != d.ActivatedMigrationToken {
+			return temporal.NewApplicationError("migration token mismatch", iface.ErrFailedPrecondition)
+		}
+		return nil
+	}})
 }
 
 func (d *WorkflowRunner) runTimerSelectorLoop(ctx workflow.Context, timerSel workflow.Selector) {
@@ -395,6 +647,9 @@ func (d *WorkflowRunner) hasQueuedTaskAdds() bool {
 func (d *WorkflowRunner) validateValidateSpec(args *iface.ValidateSpecRequest) error {
 	// Unlike validateUpdateInstance, an empty request is valid here.
 	// It allows validating the current configuration rather than a dry-run of changes.
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	return d.ensureNotDeleted()
 }
 
@@ -460,6 +715,9 @@ func (d *WorkflowRunner) handleValidateSpec(ctx workflow.Context, args *iface.Va
 }
 
 func (d *WorkflowRunner) validateUpdateInstance(args *iface.UpdateWorkerControllerInstanceRequest) error {
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	if err := d.ensureNotDeleted(); err != nil {
 		return err
 	}
@@ -492,6 +750,12 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		d.lock.Unlock()
 	}()
 
+	// Again under the lock: two updates holding the same token can both pass the validator.
+	if args.ConflictToken != nil && !bytes.Equal(args.ConflictToken, d.State.ConflictToken) {
+		return nil, temporal.NewApplicationError("conflict token mismatch", iface.ErrFailedPrecondition)
+	}
+	nextToken := nextConflictToken(d.State.ConflictToken, workflow.GetCurrentUpdateInfo(ctx).ID)
+
 	updatedSpec, scalingGroupsWithoutComputeProviderChanges, err := iface.BuildUpdatedSpec(d.State.Spec, args)
 	if err != nil {
 		d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordFailure(wcimetrics.ErrorTypeBuildUpdatedSpecFailure)
@@ -503,7 +767,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		// that way no orphaned workflows stick around and waste cycles
 		if len(updatedSpec.ScalingGroupSpecs) == 0 {
 			d.markDeleted()
-			d.State.ConflictToken = args.ConflictToken
+			d.State.ConflictToken = nextToken
 			d.State.Spec = updatedSpec
 
 			d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordSuccess()
@@ -565,7 +829,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 
 		d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime)
 		d.signalVersionWorkflow(ctx)
-		d.State.ConflictToken = args.ConflictToken
+		d.State.ConflictToken = nextToken
 		d.State.Spec = updatedSpec
 	}
 
@@ -575,6 +839,9 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 }
 
 func (d *WorkflowRunner) validateDeleteInstance(args *iface.DeleteWorkerControllerInstanceRequest) error {
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	if err := d.ensureNotDeleted(); err != nil {
 		return err
 	}
@@ -963,6 +1230,14 @@ func (d *WorkflowRunner) drainTaskAddSignalChannelToQueue() {
 	}
 }
 
+func (d *WorkflowRunner) drainTaskAddSignalsForCaN() {
+	if !d.limitPendingTaskAddSignals {
+		d.drainPendingTaskAddSignals()
+	} else {
+		d.drainTaskAddSignalChannelToQueue()
+	}
+}
+
 func (d *WorkflowRunner) drainPendingTaskAddSignals() {
 	if d.State == nil || d.signalHandler == nil || d.signalHandler.taskAddSignalChannel == nil {
 		return
@@ -979,6 +1254,15 @@ func (d *WorkflowRunner) drainPendingTaskAddSignals() {
 		d.State.PendingTaskAddSignals = append(d.State.PendingTaskAddSignals, req)
 		d.stateChanged = true
 	}
+}
+
+// nextConflictToken is unique per update and replay-stable; workflow.Now alone repeats for updates
+// handled in the same workflow task.
+func nextConflictToken(prev []byte, updateID string) []byte {
+	h := sha256.New()
+	h.Write(prev)
+	h.Write([]byte(updateID))
+	return h.Sum(nil)[:16]
 }
 
 func (d *WorkflowRunner) shouldContinueAsNew(ctx workflow.Context) bool {
@@ -1016,6 +1300,13 @@ func (d *WorkflowRunner) requestContext() RequestContext {
 		DeploymentName:    d.DeploymentName,
 		DeploymentBuildID: d.BuildId,
 	}
+}
+
+func (d *WorkflowRunner) ensureNotMigrating() error {
+	if d.migrating {
+		return temporal.NewApplicationError(iface.ErrMigrationPending, iface.ErrMigrationPending)
+	}
+	return nil
 }
 
 func (d *WorkflowRunner) ensureNotDeleted() error {

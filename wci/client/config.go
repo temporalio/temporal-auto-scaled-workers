@@ -141,13 +141,23 @@ var (
 	)
 	WorkerControllerCHASMRoutingEnabled = dynamicconfig.NewNamespaceBoolSetting(
 		"workercontroller.chasm.routing_enabled",
-		true,
-		`WorkerControllerCHASMRoutingEnabled makes clients try the CHASM backend first, falling back to the workflow.`,
+		false,
+		`WorkerControllerCHASMRoutingEnabled makes clients try the CHASM backend first, falling back to the workflow. Creation and migration also require it. Migrate WCIs back to the workflow before turning it off, or CHASM WCIs become unreachable.`,
 	)
 	WorkerControllerCHASMMigrationEnabled = dynamicconfig.NewNamespaceBoolSetting(
 		"workercontroller.chasm.migration_enabled",
 		false,
 		`WorkerControllerCHASMMigrationEnabled migrates running workflow-backed WCIs to CHASM.`,
+	)
+	WorkerControllerCHASMMigrationManualOnly = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.chasm.migration_manual_only",
+		false,
+		`WorkerControllerCHASMMigrationManualOnly turns automatic workflow → CHASM migration off whatever migration_enabled and migration_rollout_percent say; operator-requested migrations (tdbg worker-controller migrate-to-chasm) still run.`,
+	)
+	WorkerControllerCHASMMigrationPendingTTL = dynamicconfig.NewGlobalDurationSetting(
+		"workercontroller.chasm.migration_pending_ttl",
+		10*time.Minute,
+		`WorkerControllerCHASMMigrationPendingTTL is how long a migration target waits, inert, for the source to activate it before aborting itself. It must exceed the source's activation retries.`,
 	)
 	WorkerControllerCHASMMigrationRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
 		"workercontroller.chasm.migration_rollout_percent",
