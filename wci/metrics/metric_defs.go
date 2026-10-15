@@ -11,6 +11,9 @@ var (
 	TaskMatchErrorCount = metrics.NewCounterDef(
 		"worker_controller_instance_task_match_error_count",
 		metrics.WithDescription("The number of task match events that encountered errors during processing."))
+	ClientRequests = metrics.NewCounterDef(
+		"worker_controller_client_requests",
+		metrics.WithDescription("Client requests by operation and the backend that served them."))
 	WorkflowBusyCount = metrics.NewCounterDef(
 		"worker_controller_instance_workflow_busy_count",
 		metrics.WithDescription("The number of task match events dropped because the worker controller instance workflow was busy."))
@@ -92,6 +95,8 @@ const (
 	ActivityErrorTypeTagName   = "activity_error_type"
 	PathTagName                = "path"
 	SessionTagName             = "session"
+	// BackendTagName marks CHASM-served emissions; workflow emissions omit it.
+	BackendTagName = "backend"
 )
 
 // ComputeProviderNone is the sentinel compute_provider tag value used when a

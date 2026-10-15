@@ -129,6 +129,31 @@ var (
 		int(ModalClientIdleTimeoutDefault/time.Second),
 		`WorkerControllerModalClientIdleTimeoutSeconds is how long WCI keeps an unused Modal connection open. Values of 0 or less use the default.`,
 	)
+	WorkerControllerCHASMCreationEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.chasm.creation_enabled",
+		false,
+		`WorkerControllerCHASMCreationEnabled creates new WCIs as CHASM executions.`,
+	)
+	WorkerControllerCHASMCreationRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
+		"workercontroller.chasm.creation_rollout_percent",
+		0,
+		`WorkerControllerCHASMCreationRolloutPercent limits CHASM creation to this percent of deployment versions.`,
+	)
+	WorkerControllerCHASMRoutingEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.chasm.routing_enabled",
+		true,
+		`WorkerControllerCHASMRoutingEnabled makes clients try the CHASM backend first, falling back to the workflow.`,
+	)
+	WorkerControllerCHASMMigrationEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.chasm.migration_enabled",
+		false,
+		`WorkerControllerCHASMMigrationEnabled migrates running workflow-backed WCIs to CHASM.`,
+	)
+	WorkerControllerCHASMMigrationRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
+		"workercontroller.chasm.migration_rollout_percent",
+		0,
+		`WorkerControllerCHASMMigrationRolloutPercent limits migration to this percent of deployment versions.`,
+	)
 	WorkerControllerPeriodicValidationIntervalSeconds = dynamicconfig.NewGlobalIntSetting(
 		"workercontroller.periodic_validation_interval_s",
 		int((6 * time.Hour).Seconds()), // 21600
