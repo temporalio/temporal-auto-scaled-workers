@@ -19,6 +19,8 @@ import (
 	"go.temporal.io/server/service/matching/hooks"
 )
 
+const taskAddSignalTimeout = time.Second
+
 type (
 	taskHookFactoryImpl struct {
 		logger          log.Logger
@@ -140,15 +142,6 @@ func (th *taskHookImpl) processVersionTaskAdd(ctx context.Context, event *hooks.
 		return
 	}
 
-	exists, err := th.client.WorkerControllerInstanceExists(ctx, th.namespace, event.DeploymentVersion)
-	if err != nil {
-		th.recordSignalError(th.metricsHandler, err, "Failed to check for existence of worker controller instance workflow", workflowID)
-		return
-	}
-	if !exists {
-		return
-	}
-
 	request := &iface.SignalTaskAddRequest{
 		TaskQueueName:               th.taskQueueName,
 		TaskQueueType:               th.taskQueueType,
@@ -158,16 +151,25 @@ func (th *taskHookImpl) processVersionTaskAdd(ctx context.Context, event *hooks.
 		LoadedSingleSessionQueues:   event.LoadedSingleSessionQueues,
 	}
 
-	if err := th.client.SignalTaskAddEvent(ctx, th.namespace, event.DeploymentVersion, request); err != nil {
-		var notActiveErr *serviceerror.NamespaceNotActive
-		if errors.As(err, &notActiveErr) {
-			// Matching's state can be stale during a failover; history is authoritative and rejects the signal, so treat it as a skip.
-			wcimetrics.TaskAddNamespaceNotActiveCount.With(th.metricsHandler).Record(1)
-			return
-		}
-		th.logger.Error("Failed to signal task add event", tag.Error(err), tag.WorkflowID(workflowID))
-		wcimetrics.TaskMatchErrorCount.With(th.metricsHandler).Record(1)
+	// Bound the time this adds to matching's AddTask.
+	signalCtx, cancel := context.WithTimeout(ctx, taskAddSignalTimeout)
+	defer cancel()
+	err := th.client.SignalTaskAddEvent(signalCtx, th.namespace, event.DeploymentVersion, request)
+	if err == nil {
+		return
 	}
+	// Matching's state can be stale during a failover; history is authoritative and rejects the signal, so treat it as a skip.
+	var notActiveErr *serviceerror.NamespaceNotActive
+	if errors.As(err, &notActiveErr) {
+		wcimetrics.TaskAddNamespaceNotActiveCount.With(th.metricsHandler).Record(1)
+		return
+	}
+	// No WCI, or a closed one.
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		return
+	}
+	th.recordSignalError(th.metricsHandler, err, "Failed to signal task add event", workflowID)
 }
 
 func (th *taskHookImpl) processSessionTaskAdd(ctx context.Context, event *hooks.TaskAddHookDetails) {

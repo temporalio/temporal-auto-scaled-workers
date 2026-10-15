@@ -26,38 +26,28 @@ import (
 	"go.temporal.io/server/service/matching/hooks"
 )
 
-// fakeHookClient only implements the methods ProcessTaskAdd calls; the embedded
-// interface panics on anything else so an unexpected call is loud.
+// fakeHookClient implements only SignalTaskAddEvent; other calls panic.
 type fakeHookClient struct {
 	Client
 
-	existsErr     error
-	exists        bool
-	signalCalls   int
-	existsCalls   int
-	signaledError error
-
+	signalErr      error
+	signalCalls    int
+	signalDeadline time.Duration
 	signalRequests []*iface.SignalTaskAddRequest
 }
 
-func (f *fakeHookClient) WorkerControllerInstanceExists(
-	_ context.Context,
-	_ *namespace.Namespace,
-	_ *deploymentpb.WorkerDeploymentVersion,
-) (bool, error) {
-	f.existsCalls++
-	return f.exists, f.existsErr
-}
-
 func (f *fakeHookClient) SignalTaskAddEvent(
-	_ context.Context,
+	ctx context.Context,
 	_ *namespace.Namespace,
 	_ *deploymentpb.WorkerDeploymentVersion,
 	request *iface.SignalTaskAddRequest,
 ) error {
 	f.signalCalls++
 	f.signalRequests = append(f.signalRequests, request)
-	return f.signaledError
+	if deadline, ok := ctx.Deadline(); ok {
+		f.signalDeadline = time.Until(deadline)
+	}
+	return f.signalErr
 }
 
 func newTestHook(t *testing.T, client Client) (*taskHookImpl, *metricstest.CaptureHandler) {
@@ -91,129 +81,42 @@ func countMetric(snapshot metricstest.CaptureSnapshot, def string) int {
 	return total
 }
 
-func TestProcessTaskAdd_ExistsErrorClassification(t *testing.T) {
+func TestProcessTaskAdd_SignalErrorClassification(t *testing.T) {
 	busy := &serviceerror.ResourceExhausted{
 		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
 		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 		Message: "Workflow is busy.",
 	}
-
-	tests := []struct {
-		name         string
-		err          error
-		wantBusy     int
-		wantCanceled int
-		wantError    int
-	}{
-		{
-			name:     "busy_workflow",
-			err:      busy,
-			wantBusy: 1,
-		},
-		{
-			name:     "busy_workflow_wrapped",
-			err:      fmt.Errorf("describe failed: %w", busy),
-			wantBusy: 1,
-		},
-		{
-			// The error crosses a gRPC boundary in production; the cause travels
-			// in the ResourceExhaustedFailure detail, not the message.
-			name:     "busy_workflow_through_grpc_status",
-			err:      serviceerror.FromStatus(serviceerror.ToStatus(busy)),
-			wantBusy: 1,
-		},
-		{
-			name:         "context_canceled",
-			err:          context.Canceled,
-			wantCanceled: 1,
-		},
-		{
-			name:         "context_canceled_wrapped",
-			err:          fmt.Errorf("describe failed: %w", context.Canceled),
-			wantCanceled: 1,
-		},
-		{
-			name:      "deadline_exceeded_is_an_error",
-			err:       context.DeadlineExceeded,
-			wantError: 1,
-		},
-		{
-			name:      "resource_exhausted_other_cause",
-			err:       serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "slow down"),
-			wantError: 1,
-		},
-		{
-			name:      "unrelated_error",
-			err:       serviceerror.NewUnavailable("history unavailable"),
-			wantError: 1,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &fakeHookClient{existsErr: tc.err}
-			hook, handler := newTestHook(t, client)
-
-			capture := handler.StartCapture()
-			defer handler.StopCapture(capture)
-
-			hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{
-				DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
-					DeploymentName: "test-deployment",
-					BuildId:        "build-1",
-				},
-			})
-
-			snapshot := capture.Snapshot()
-			require.Equal(t, tc.wantBusy, countMetric(snapshot, wcimetrics.WorkflowBusyCount.Name()),
-				"workflow-busy count")
-			require.Equal(t, tc.wantCanceled, countMetric(snapshot, wcimetrics.TaskAddContextCanceledCount.Name()),
-				"context-canceled count")
-			require.Equal(t, tc.wantError, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()),
-				"task-match error count")
-			require.Zero(t, client.signalCalls, "no signal should be sent when the existence check fails")
-		})
-	}
-}
-
-func TestProcessTaskAdd_ExistingInstanceSignals(t *testing.T) {
-	client := &fakeHookClient{exists: true}
-	hook, handler := newTestHook(t, client)
-
-	capture := handler.StartCapture()
-	defer handler.StopCapture(capture)
-
-	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{
-		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
-			DeploymentName: "test-deployment",
-			BuildId:        "build-1",
-		},
-	})
-
-	snapshot := capture.Snapshot()
-	require.Equal(t, 1, client.signalCalls)
-	require.Zero(t, countMetric(snapshot, wcimetrics.WorkflowBusyCount.Name()))
-	require.Zero(t, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()))
-}
-
-func TestProcessTaskAdd_SignalErrorClassification(t *testing.T) {
 	notActive := serviceerror.NewNamespaceNotActive("test-namespace", "cluster-b", "cluster-a")
 
 	tests := []struct {
 		name          string
 		err           error
+		wantBusy      int
+		wantCanceled  int
 		wantNotActive int
 		wantError     int
 	}{
+		{name: "success"},
+		// No WCI, or a closed one.
+		{name: "not_found", err: serviceerror.NewNotFound("workflow execution already completed")},
+		{name: "busy_workflow", err: busy, wantBusy: 1},
+		{name: "busy_workflow_wrapped", err: fmt.Errorf("signal failed: %w", busy), wantBusy: 1},
+		// The cause travels in the gRPC status detail, not the message.
+		{name: "busy_workflow_through_grpc_status", err: serviceerror.FromStatus(serviceerror.ToStatus(busy)), wantBusy: 1},
 		{name: "namespace_not_active", err: notActive, wantNotActive: 1},
 		{name: "namespace_not_active_wrapped", err: fmt.Errorf("signal failed: %w", notActive), wantNotActive: 1},
 		{name: "namespace_not_active_through_grpc_status", err: serviceerror.FromStatus(serviceerror.ToStatus(notActive)), wantNotActive: 1},
+		{name: "context_canceled", err: context.Canceled, wantCanceled: 1},
+		{name: "context_canceled_wrapped", err: fmt.Errorf("signal failed: %w", context.Canceled), wantCanceled: 1},
+		{name: "deadline_exceeded_is_an_error", err: context.DeadlineExceeded, wantError: 1},
+		{name: "resource_exhausted_other_cause", err: serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "slow down"), wantError: 1},
 		{name: "unrelated_error", err: serviceerror.NewUnavailable("history unavailable"), wantError: 1},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &fakeHookClient{exists: true, signaledError: tc.err}
+			client := &fakeHookClient{signalErr: tc.err}
 			hook, handler := newTestHook(t, client)
 
 			capture := handler.StartCapture()
@@ -227,11 +130,13 @@ func TestProcessTaskAdd_SignalErrorClassification(t *testing.T) {
 			})
 
 			snapshot := capture.Snapshot()
-			require.Equal(t, 1, client.signalCalls)
-			require.Equal(t, tc.wantNotActive, countMetric(snapshot, wcimetrics.TaskAddNamespaceNotActiveCount.Name()),
-				"namespace-not-active count")
-			require.Equal(t, tc.wantError, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()),
-				"task-match error count")
+			require.Equal(t, 1, client.signalCalls, "signals directly, without an existence probe")
+			require.Equal(t, tc.wantBusy, countMetric(snapshot, wcimetrics.WorkflowBusyCount.Name()), "workflow-busy count")
+			require.Equal(t, tc.wantCanceled, countMetric(snapshot, wcimetrics.TaskAddContextCanceledCount.Name()), "context-canceled count")
+			require.Equal(t, tc.wantNotActive, countMetric(snapshot, wcimetrics.TaskAddNamespaceNotActiveCount.Name()), "namespace-not-active count")
+			require.Equal(t, tc.wantError, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()), "task-match error count")
+			require.Positive(t, client.signalDeadline)
+			require.LessOrEqual(t, client.signalDeadline, taskAddSignalTimeout)
 		})
 	}
 }
@@ -370,7 +275,6 @@ func TestProcessTaskAdd_StickySessionSignalsWithStart(t *testing.T) {
 		TaskQueueType:               enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		NoSyncMatchSignalsSinceLast: 1,
 	}, call.request)
-	require.Zero(t, client.existsCalls, "session path skips the existence check")
 	require.Zero(t, client.signalCalls)
 	require.Zero(t, countMetric(capture.Snapshot(), wcimetrics.TaskMatchErrorCount.Name()))
 }
@@ -482,7 +386,7 @@ func TestProcessTaskAdd_StickySessionsIndependent(t *testing.T) {
 
 // The version path still batches no-sync tasks: a second add inside the no-sync interval is held.
 func TestProcessTaskAdd_VersionPathNoSyncStillBatched(t *testing.T) {
-	client := &fakeHookClient{exists: true}
+	client := &fakeHookClient{}
 	hook, _ := newTestHook(t, client)
 
 	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion()})
@@ -511,7 +415,6 @@ func TestProcessTaskAdd_StickyIgnored(t *testing.T) {
 			hook.ProcessTaskAdd(t.Context(), tc.event)
 
 			require.Empty(t, client.sessionCalls)
-			require.Zero(t, client.existsCalls)
 			require.Zero(t, client.signalCalls)
 			require.Empty(t, hook.lastSignalDetails)
 		})
@@ -549,7 +452,7 @@ func TestProcessTaskAdd_NamespaceActiveCheck(t *testing.T) {
 			clusterMetadata := cluster.NewMockMetadata(ctrl)
 			clusterMetadata.EXPECT().GetCurrentClusterName().Return(thisCluster).AnyTimes()
 
-			client := &fakeHookClient{exists: true}
+			client := &fakeHookClient{}
 			hook, handler := newTestHook(t, client)
 			hook.namespace = globalNamespace(thisCluster)
 			hook.nsRegistry = nsRegistry
@@ -567,7 +470,6 @@ func TestProcessTaskAdd_NamespaceActiveCheck(t *testing.T) {
 
 			snapshot := capture.Snapshot()
 			require.Equal(t, tc.wantSignal, client.signalCalls, "signal calls")
-			require.Equal(t, tc.wantSignal, client.existsCalls, "exists checks only run when signaling")
 			require.Equal(t, tc.wantNotActive, countMetric(snapshot, wcimetrics.TaskAddNamespaceNotActiveCount.Name()),
 				"namespace-not-active count")
 			require.Zero(t, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()))
@@ -576,12 +478,11 @@ func TestProcessTaskAdd_NamespaceActiveCheck(t *testing.T) {
 }
 
 func TestProcessTaskAdd_NonStickyIgnoresSessionOptions(t *testing.T) {
-	client := &fakeSessionHookClient{fakeHookClient: fakeHookClient{exists: true}}
+	client := &fakeSessionHookClient{fakeHookClient: fakeHookClient{}}
 	hook, _ := newTestHook(t, client)
 
 	hook.ProcessTaskAdd(t.Context(), sessionTaskAdd("session-1", false))
 
-	require.Equal(t, 1, client.existsCalls)
 	require.Equal(t, 1, client.signalCalls)
 	require.Empty(t, client.sessionCalls)
 }
@@ -637,7 +538,6 @@ func TestProcessTaskAdd_StickySessionDisabledNamespace(t *testing.T) {
 	hook.ProcessTaskAdd(t.Context(), sessionTaskAdd("session-1", false))
 
 	require.Empty(t, client.sessionCalls)
-	require.Zero(t, client.existsCalls)
 	require.Zero(t, client.signalCalls)
 }
 
@@ -651,7 +551,6 @@ func TestProcessTaskAdd_StickySessionFlagOff(t *testing.T) {
 	hook.ProcessTaskAdd(t.Context(), sessionTaskAdd("session-1", true))
 
 	require.Empty(t, client.sessionCalls)
-	require.Zero(t, client.existsCalls)
 	require.Zero(t, client.signalCalls)
 	require.Empty(t, hook.lastSignalDetails)
 }
@@ -660,7 +559,7 @@ func TestProcessTaskAdd_StickySessionFlagOff(t *testing.T) {
 func TestProcessTaskAdd_VersionPathIndependentOfSessionFlag(t *testing.T) {
 	for _, sessionEnabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("session_enabled=%v", sessionEnabled), func(t *testing.T) {
-			client := &fakeSessionHookClient{fakeHookClient: fakeHookClient{exists: true, signaledError: serviceerror.NewUnavailable("history unavailable")}}
+			client := &fakeSessionHookClient{fakeHookClient: fakeHookClient{signalErr: serviceerror.NewUnavailable("history unavailable")}}
 			hook, handler := newTestHook(t, client)
 			hook.dc = testHookDC(true, sessionEnabled)
 			capture := handler.StartCapture()
@@ -669,7 +568,6 @@ func TestProcessTaskAdd_VersionPathIndependentOfSessionFlag(t *testing.T) {
 			hook.ProcessTaskAdd(t.Context(), sessionTaskAdd("session-1", false))
 
 			require.Empty(t, client.sessionCalls)
-			require.Equal(t, 1, client.existsCalls)
 			require.Equal(t, 1, client.signalCalls)
 			snapshot := capture.Snapshot()
 			require.Equal(t, 1, countMetric(snapshot, wcimetrics.TaskMatchErrorCount.Name()))
@@ -684,7 +582,7 @@ func TestProcessTaskAdd_VersionPathIndependentOfSessionFlag(t *testing.T) {
 
 // LoadedSingleSessionQueues is a gauge: each signal carries the value from the task add that sends it.
 func TestProcessTaskAdd_VersionPathLoadedSingleSessionQueues(t *testing.T) {
-	client := &fakeHookClient{exists: true}
+	client := &fakeHookClient{}
 	hook, _ := newTestHook(t, client)
 	id := GenerateWorkerControllerInstanceWorkflowID(testVersion())
 
@@ -700,7 +598,7 @@ func TestProcessTaskAdd_VersionPathLoadedSingleSessionQueues(t *testing.T) {
 }
 
 func TestProcessTaskAdd_VersionPathLoadedSingleSessionQueuesAbsent(t *testing.T) {
-	client := &fakeHookClient{exists: true}
+	client := &fakeHookClient{}
 	hook, _ := newTestHook(t, client)
 
 	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion()})
