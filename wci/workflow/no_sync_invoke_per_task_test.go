@@ -29,7 +29,7 @@ func noSyncInvokePerTaskGroup(t *testing.T, providerType iface.ComputeProviderTy
 	}
 }
 
-// A version WCI whose invoke group uses no-sync with invoke_per_task runs the real HandleTaskAddSignal and issues one
+// A version WCI whose invoke-strategy group uses no-sync with invoke_per_task runs the real HandleTaskAddSignal and issues one
 // InvokeWorker activity per batched no-sync task.
 func TestVersionWorkflow_NoSyncInvokePerTaskInvokesPerBatchedTask(t *testing.T) {
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
@@ -43,7 +43,7 @@ func TestVersionWorkflow_NoSyncInvokePerTaskInvokesPerBatchedTask(t *testing.T) 
 		},
 	}
 
-	activities := NewActivities(nil, nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil, nil)
 	testWorkflow := func(ctx sdkworkflow.Context, args *iface.WorkerControllerInstanceWorkflowArgs) error {
 		return Workflow(ctx,
 			func() WorkerControllerInstanceWorkflowVersion { return CheckWorkerControllerEnabledVersion },
