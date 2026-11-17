@@ -23,6 +23,7 @@ func resolveComponent(t *testing.T, opts ...fx.Option) *workerComponent {
 	app := fxtest.New(t, append(opts,
 		fx.Supply(&dynamicconfig.Collection{}),
 		fx.Provide(func() sdk.ClientFactory { return nil }),
+		fx.Provide(func() client.Client { return testWCIClient }),
 		Module,
 		fx.Populate(&components),
 	)...)
@@ -44,4 +45,13 @@ func TestModuleDepsAreOptional(t *testing.T) {
 	assert.Nil(t, component.staticConfig)
 	assert.Nil(t, component.clusterMetadata)
 	assert.Nil(t, component.nsRegistry)
+}
+
+type fakeWCIClient struct{ client.Client }
+
+var testWCIClient client.Client = &fakeWCIClient{}
+
+func TestModuleInjectsWCIClient(t *testing.T) {
+	component := resolveComponent(t)
+	assert.Same(t, testWCIClient, component.wciClient)
 }
