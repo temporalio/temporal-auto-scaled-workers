@@ -37,6 +37,7 @@ Dev/test-only providers are excluded by default; build with `-tags computeprovid
 | Algorithm | Type string | Description |
 |---|---|---|
 | No-sync | `no-sync` | Scales up when backlog or arrival rate exceeds thresholds; cools down between invocations |
+| Rate Based | `rate-based` | Scales up and down with backlog to configured max/min with scaling/cooling controls |
 
 ## Configuration
 
@@ -154,6 +155,7 @@ A host can instead supply Modal OAuth credentials (client ID, signing key and re
 | `suppress_scale_up_ms` | `120000` | How long each confirming poll suppresses scale-up for. Must be greater than `suppress_poll_interval_ms` when `scale_up_dispatch_rate_epsilon > 0`. |
 | `suppress_poll_interval_ms` | `90000` | Metrics poll interval while any queue type is suppressed. |
 | `metrics_poll_interval_ms` | `60000` | How often to poll task queue metrics |
+| `invoke_per_task` | `false` | Bool. When `true`, each task-add signal invokes one worker per no-sync task it reports, with no cooloff and no suppression, so every session-starting task gets its own worker. `scale_up_cooloff_ms` then only gates poll-driven scale-ups. Can't be combined with `scale_up_dispatch_rate_epsilon`, `scale_up_dispatch_rate_epsilon_confirm_ms`, `suppress_scale_up_ms` or `suppress_poll_interval_ms`. |
 
 ## Client API
 
