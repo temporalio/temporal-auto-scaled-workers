@@ -49,6 +49,7 @@ type (
 		namespace             *namespace.Namespace
 		workflowserviceClient workflowservice.WorkflowServiceClient
 		staticConfig          *client.StaticConfig
+		wciClient             client.Client
 	}
 
 	// RequestContext aliases the compute-provider request context so activity
@@ -152,6 +153,7 @@ func metricsHandler(ctx context.Context, rc RequestContext, activityType wcimetr
 		wcimetrics.WorkerDeploymentBuildIDTag: rc.DeploymentBuildID,
 		wcimetrics.ActivityTypeTag:            string(activityType),
 		wcimetrics.ComputeProviderTag:         computeProviderTagValue(provider),
+		wcimetrics.SessionTagName:             wcimetrics.SessionTagValue(rc.SessionID != ""),
 	})
 }
 
@@ -176,12 +178,14 @@ func NewActivities(
 	dc *dynamicconfig.Collection,
 	workflowserviceClient workflowservice.WorkflowServiceClient,
 	staticConfig *client.StaticConfig,
+	wciClient client.Client,
 ) *Activities {
 	return &Activities{
 		dc:                    dc,
 		namespace:             namespace,
 		workflowserviceClient: workflowserviceClient,
 		staticConfig:          staticConfig,
+		wciClient:             wciClient,
 	}
 }
 
@@ -419,6 +423,13 @@ func (a *Activities) InvokeWorker(ctx context.Context, req *InvokeWorkerActivity
 	defer cancel()
 	if err := provider.InvokeWorker(timeoutCtx, req.RequestContext, config); err != nil {
 		recordError(computeProviderErrorType(err))
+		// A provider marks failures that will keep failing (e.g. an invalid session ID)
+		// with its own non-retryable error; surface those as non-retryable so the
+		// activity is not retried. The provider error is kept as the cause.
+		var nrErr *computeprovider.NonRetryableError
+		if stderrors.As(err, &nrErr) {
+			return temporal.NewNonRetryableApplicationError(err.Error(), "InvokeWorkerFailed", err)
+		}
 		return temporal.NewApplicationErrorWithCause(err.Error(), "InvokeWorkerFailed", err)
 	}
 

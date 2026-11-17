@@ -2,6 +2,8 @@
 package wci
 
 import (
+	"context"
+
 	"go.uber.org/fx"
 
 	"go.temporal.io/auto-scaled-workers/wci/client"
@@ -65,7 +67,29 @@ var Module = fx.Options(
 		computeprovider.SetGCPImpersonationChainProvider(p)
 	}),
 	modalSecretSourceModule,
+	wciClientModule,
 	fx.Invoke(ServiceLifetimeHooks),
+)
+
+// wciClientModule provides the WCI client (client.Module) that the WCI activities use to read a
+// session WCI's parent version WCI. Its History client comes from the client bean, and its
+// visibility manager is built like the Worker service's (worker.VisibilityManagerProvider).
+var wciClientModule = fx.Options(
+	fx.Provide(resource.ClientBeanProvider),
+	fx.Provide(resource.HistoryRawClientProvider),
+	fx.Provide(resource.HistoryClientProvider),
+	fx.Provide(resource.TimeSourceProvider),
+	fx.Provide(resource.SearchAttributeProviderProvider),
+	fx.Provide(resource.SearchAttributeMapperProviderProvider),
+	fx.Provide(worker.VisibilityManagerConfigProvider),
+	fx.Provide(worker.VisibilityManagerProvider),
+	client.Module,
+	// This service runs the WCI workflows on WorkerControllerPerNSWorkerTaskQueue (see
+	// PerNamespaceWorkerManagerProvider), so WCIs the client starts must use it too. This is
+	// what saas-temporal does for Matching and Worker with an fx.Decorate.
+	fx.Invoke(func(c client.Client) error {
+		return c.UpdateTaskQueueName(context.Background(), client.WorkerControllerPerNSWorkerTaskQueue)
+	}),
 )
 
 // modalSecretSourceModule installs the Modal SDK default, which a host replaces with fx.Decorate to
@@ -142,6 +166,7 @@ func ThrottledLoggerRpsFnProvider(serviceConfig *worker.Config) resource.Throttl
 type staticConfigDeps struct {
 	fx.In
 	StaticConfig *client.StaticConfig `optional:"true"`
+	WCIClient    client.Client
 }
 
 func PerNamespaceWorkerManagerProvider(
@@ -155,7 +180,7 @@ func PerNamespaceWorkerManagerProvider(
 	staticConfig staticConfigDeps,
 ) *worker.PerNamespaceWorkerManager {
 	components := []workercommon.PerNSWorkerComponent{
-		workercomponent.NewWCIPerNSWorkerComponent(dynamicConfig, sdkClientFactory, staticConfig.StaticConfig),
+		workercomponent.NewWCIPerNSWorkerComponent(dynamicConfig, sdkClientFactory, staticConfig.StaticConfig, staticConfig.WCIClient),
 	}
 
 	return worker.NewPerNamespaceWorkerManager(
