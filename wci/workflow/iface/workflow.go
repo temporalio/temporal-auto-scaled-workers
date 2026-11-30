@@ -21,7 +21,8 @@ const (
 	WorkerControllerInstanceValidateWorkflowType = "temporal-sys-worker-controller-instance-validate-workflow"
 
 	// Namespace division
-	WorkerControllerInstanceNamespaceDivision = "TemporalWorkerControllerInstance"
+	WorkerControllerInstanceNamespaceDivision        = "TemporalWorkerControllerInstance"
+	WorkerControllerSessionInstanceNamespaceDivision = "TemporalWorkerControllerSessionInstance"
 
 	// Queries
 	QueryDescribeWorkerControllerInstance       = "describe-wci"
@@ -76,6 +77,20 @@ type (
 		DeploymentName string                              `json:"deployment_name,omitempty"`
 		BuildId        string                              `json:"build_id,omitempty"`
 		State          *WorkerControllerInstanceLocalState `json:"state"`
+
+		// Session is set only for session WCIs. A nil value means this is a version WCI.
+		// It is carried through continue-as-new together with State.
+		Session *WorkerControllerInstanceSessionArgs `json:"session,omitempty"`
+	}
+
+	// WorkerControllerInstanceSessionArgs identifies the session a session WCI scales. The
+	// worker deployment version (parent version WCI) it takes its compute config from is
+	// WorkerControllerInstanceWorkflowArgs.DeploymentName / BuildId.
+	WorkerControllerInstanceSessionArgs struct {
+		// SessionID is the AgentCore runtime session ID.
+		SessionID string `json:"session_id,omitempty"`
+		// SessionQueue is the session sticky task queue name.
+		SessionQueue string `json:"session_queue,omitempty"`
 	}
 
 	WorkerControllerInstanceLocalState struct {
@@ -177,6 +192,24 @@ func NewValidationStatusFailed(t time.Time, msg string) *ValidationStatus {
 		Status:             ValidationResultFailed,
 		ErrMessage:         msg,
 	}
+}
+
+func (a *WorkerControllerInstanceWorkflowArgs) IsSession() bool {
+	return a != nil && a.Session != nil
+}
+
+func (s *WorkerControllerInstanceSessionArgs) Validate() error {
+	if s == nil {
+		return errors.New("session args are required")
+	}
+	var errs []error
+	if s.SessionID == "" {
+		errs = append(errs, errors.New("session ID is required"))
+	}
+	if s.SessionQueue == "" {
+		errs = append(errs, errors.New("session queue is required"))
+	}
+	return errors.Join(errs...)
 }
 
 func DecodeWorkerControllerInstanceMemo(memo *commonpb.Memo) (*WorkerControllerInstanceMemo, error) {
