@@ -91,3 +91,20 @@ func TestEnabledComputeProviders_NamespaceOverridesCellDefault(t *testing.T) {
 	// A Lambda namespace with no entry inherits the cell-wide value.
 	require.Equal(t, []string{"aws-lambda"}, get("lambda-ns"))
 }
+
+// workercontroller.session.enabled is a namespace bool that defaults to off, so
+// session WCIs are only started where it is explicitly turned on.
+func TestSessionEnabledSetting_KeyDefaultAndOverride(t *testing.T) {
+	require.Equal(t, "workercontroller.session.enabled", WorkerControllerSessionEnabled.Key().String())
+
+	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{}, log.NewNoopLogger())
+	require.False(t, WorkerControllerSessionEnabled.Get(dc)("ns-a"))
+
+	dc = dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+		WorkerControllerSessionEnabled.Key(): []dynamicconfig.ConstrainedValue{
+			{Constraints: dynamicconfig.Constraints{Namespace: "ns-a"}, Value: true},
+		},
+	}, log.NewNoopLogger())
+	require.True(t, WorkerControllerSessionEnabled.Get(dc)("ns-a"))
+	require.False(t, WorkerControllerSessionEnabled.Get(dc)("ns-b"))
+}
