@@ -3,16 +3,33 @@ package modal
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	modalsdk "github.com/modal-labs/modal-client/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	computeprovider "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+	"go.temporal.io/sdk/activity"
 )
 
 // errWCIOwned marks a failure caused by the worker controller's setup rather than the customer's config.
 var errWCIOwned = errors.New("worker-controller configuration error")
+
+// customerFacing hides the details of a failure in WCI's own credential setup, which would otherwise
+// reach the customer with secret storage details, and logs them instead.
+func customerFacing(ctx context.Context, err error, workspaceID string) error {
+	if !errors.Is(err, errWCIOwned) {
+		return err
+	}
+	if activity.IsActivity(ctx) {
+		activity.GetLogger(ctx).Warn("Modal credentials could not be loaded", "WorkspaceID", workspaceID, "Error", err)
+	}
+	if errors.Is(err, ErrCredentialsNotFound) {
+		return fmt.Errorf("no Modal credentials are available for workspace %q", workspaceID)
+	}
+	return errors.New("could not load the Modal credentials for this workspace; try again, or contact your Temporal server's operator if it persists")
+}
 
 func classifyFailure(err error) computeprovider.FailureClass {
 	if err == nil {
