@@ -3,6 +3,7 @@ package client
 import (
 	"time"
 
+	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -18,7 +19,8 @@ type (
 	}
 
 	StaticConfig struct {
-		RegionID string
+		RegionID                        string
+		EnabledCloudsPerComputeProvider map[iface.ComputeProviderType][]string
 	}
 )
 

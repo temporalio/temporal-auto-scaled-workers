@@ -35,6 +35,7 @@ const (
 	// Cluster metadata tag naming a cell's region, in the form a compute config's region_ids
 	// use, e.g. "aws-us-east-1".
 	clusterRegionIDTag = "region-id"
+	clusterCloudTag    = "cloud"
 
 	validateSpecTimeout           = 15 * time.Second
 	startNewWorkerInstanceTimeout = 60 * time.Second
@@ -238,6 +239,11 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
 			return nil, temporal.NewApplicationError(fmt.Sprintf("%s: Could not instantiate compute provider with type '%s'", key, entry.Compute.ProviderType), "InvalidArgument")
 		}
+
+		if !a.isProviderEnabledAcrossNamespaceClusters(logger, entry.Compute.ProviderType) {
+			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
+			return nil, temporal.NewApplicationError(fmt.Sprintf("%s: compute provider '%s' is not enabled across all of the namespace's clusters", key, entry.Compute.ProviderType), "InvalidArgument")
+		}
 		logger.Debug("Validating compute provider", "scaling_group_name", key, "compute_provider_type", entry.Compute.ProviderType)
 		config := map[string]any{}
 		if err := sdk.PreferProtoDataConverter.FromPayload(entry.Compute.Config, &config); err != nil {
@@ -317,6 +323,60 @@ func (a *Activities) clusterRegionIds(clusters []string) []string {
 		}
 	}
 	return regionIds
+}
+
+// clusterClouds maps the given cells to the clouds they run in. A partial map returns nil: without
+// the full set there is no way to tell an unsupported cloud from a missing tag.
+func (a *Activities) clusterClouds(clusters []string) []string {
+	if a.clusterMetadata == nil {
+		return nil
+	}
+	allInfo := a.clusterMetadata.GetAllClusterInfo()
+
+	clouds := make([]string, 0, len(clusters))
+	for _, c := range clusters {
+		cloud := allInfo[c].Tags[clusterCloudTag]
+		if cloud == "" {
+			return nil
+		}
+		if !slices.Contains(clouds, cloud) {
+			clouds = append(clouds, cloud)
+		}
+	}
+	return clouds
+}
+
+// isProviderEnabledAcrossNamespaceClusters reports whether the provider can run on every cloud the namespace replicates to.
+// The clouds come from StaticConfig, so leaving them unset skips this validation. It is also skipped when we do not
+// have the cloud information available for all of the clusters (a.clusterClouds returns nil).
+func (a *Activities) isProviderEnabledAcrossNamespaceClusters(logger sdklog.Logger, providerType iface.ComputeProviderType) bool {
+	if a.staticConfig == nil {
+		return true
+	}
+	enabledClouds, validationEnabled := a.staticConfig.EnabledCloudsPerComputeProvider[providerType]
+	if !validationEnabled {
+		return true
+	}
+
+	ns := a.currentNamespace()
+	if ns == nil {
+		// Without the namespace there is no way to tell, so reject rather than let an unsupported
+		// config through.
+		logger.Warn("Rejecting the compute provider, the namespace is not readable", "compute_provider_type", providerType)
+		return false
+	}
+	clusters := ns.ClusterNames(namespace.EmptyBusinessID)
+	nsClouds := a.clusterClouds(clusters)
+	if len(nsClouds) == 0 {
+		logger.Warn("Skipping the cross-cloud compute provider check, not every cluster of the namespace has a cloud tag", "clusters", clusters, "compute_provider_type", providerType)
+		return true
+	}
+	for _, cloud := range nsClouds {
+		if !slices.Contains(enabledClouds, cloud) {
+			return false
+		}
+	}
+	return true
 }
 
 // specWarnings reports concerns that do not make a spec invalid: a regionId the namespace has a
