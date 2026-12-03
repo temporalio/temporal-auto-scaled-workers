@@ -93,6 +93,10 @@ func (a *deferredScalingDecisionTestAlgorithm) TaskQueueRegistrationActions(_ co
 	return &scalingalgorithm.TaskQueueRegistrationResponse{Status: status}, nil
 }
 
+func (a *deferredScalingDecisionTestAlgorithm) InactiveGroupActions(context.Context, iface.ScalingAlgorithmConfig, iface.ScalingAlgorithmStatus) (*scalingalgorithm.MetricsPollResponse, error) {
+	return &scalingalgorithm.MetricsPollResponse{}, nil
+}
+
 func (a *deferredScalingDecisionTestAlgorithm) ProcessTaskAdd(
 	_ context.Context,
 	_ iface.ScalingAlgorithmConfig,
@@ -200,7 +204,7 @@ func TestHandleTaskAddSignalReturnsDeferredAction(t *testing.T) {
 		"activity": {"phase": "untouched"},
 	}
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	req := HandleTaskAddSignalActivityRequest{
 		Request: event,
 		Spec: &iface.WorkerControllerInstanceSpec{
@@ -245,7 +249,7 @@ func TestHandleDeferredScalingDecisionProcessesAction(t *testing.T) {
 	event := newTestSignalTaskAddEvent()
 	priorStatus := iface.ScalingAlgorithmStatus{"phase": "process"}
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	req := HandleDeferredScalingDecisionActivityRequest{
 		Request:            event,
 		ScalingGroupKey:    "workflow",
@@ -334,7 +338,7 @@ func TestHandleDeferredScalingDecisionDropsOnInputErrors(t *testing.T) {
 		},
 	}
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	var suite testsuite.WorkflowTestSuite
 
 	for _, tc := range cases {
@@ -384,7 +388,7 @@ func TestHandleDeferredScalingDecisionPropagatesAlgorithmError(t *testing.T) {
 	deferredErr := errors.New("simulated deferred algorithm failure")
 	algo.deferredErr = deferredErr
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	req := HandleDeferredScalingDecisionActivityRequest{
 		Request:            newTestSignalTaskAddEvent(),
 		ScalingGroupKey:    "workflow",
@@ -415,7 +419,7 @@ func TestHandleActionsProcessesDeferredScalingDecision(t *testing.T) {
 	computeConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	event := newTestSignalTaskAddEvent()
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
 		NamespaceName:  "test-namespace",
@@ -517,7 +521,7 @@ func TestHandleActionsDropsDeferredActionGuards(t *testing.T) {
 				currentDeferredScalingDecisionTestAlgorithm = nil
 			})
 
-			activities := NewActivities(nil, nil, nil)
+			activities := NewActivities(nil, nil, nil, nil)
 			args := &iface.WorkerControllerInstanceWorkflowArgs{
 				NamespaceName:  "test-namespace",
 				DeploymentName: "test-deployment",
@@ -583,7 +587,7 @@ func TestHandleNoSyncMatchSignalAppliesStatusBeforeDeferredDispatch(t *testing.T
 	scalingConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(iface.ScalingAlgorithmConfig{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	event := newTestSignalTaskAddEvent()
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
 		NamespaceName:  "test-namespace",
@@ -655,7 +659,7 @@ func TestPullStatsAppliesStatusBeforeHandleActions(t *testing.T) {
 	computeConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil)
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
 		NamespaceName:  "test-namespace",
 		DeploymentName: "test-deployment",
@@ -758,7 +762,7 @@ func runDeferredActivityWithFakeClient(t *testing.T, algo *deferredScalingDecisi
 	scalingConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(iface.ScalingAlgorithmConfig{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, fake)
+	activities := NewActivities(nil, nil, fake, nil)
 	req := HandleDeferredScalingDecisionActivityRequest{
 		RequestContext: RequestContext{
 			NamespaceName:     "test-namespace",
@@ -911,7 +915,7 @@ func NewTestDynamicConfigCollection() *dynamicconfig.Collection {
 func runInvokeWorkersToRegisterTaskQueues(t *testing.T, fake *fakeWorkflowServiceClient, spec iface.WorkerControllerInstanceSpec, scalingStatus map[string]iface.ScalingAlgorithmStatus) *InvokeWorkersToRegisterTaskQueuesResponse {
 	t.Helper()
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
-	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake)
+	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, nil)
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -936,7 +940,7 @@ func runInvokeWorkersToRegisterTaskQueues(t *testing.T, fake *fakeWorkflowServic
 func runInvokeWorkersToRegisterTaskQueuesErr(t *testing.T, fake *fakeWorkflowServiceClient, spec iface.WorkerControllerInstanceSpec) (*InvokeWorkersToRegisterTaskQueuesResponse, error) {
 	t.Helper()
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
-	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake)
+	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, nil)
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -1093,6 +1097,51 @@ func TestComputeProviderErrorType(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, computeProviderErrorType(tc.err))
+		})
+	}
+}
+
+func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
+	failingConfig, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{"illegal_field": "x"})
+	require.NoError(t, err)
+	okConfig, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{})
+	require.NoError(t, err)
+	group := func(providerType iface.ComputeProviderType, config *commonpb.Payload) iface.ScalingGroupSpec {
+		return iface.ScalingGroupSpec{Compute: iface.ComputeProviderSpec{ProviderType: providerType, Config: config}}
+	}
+
+	tests := []struct {
+		name    string
+		bad     iface.ScalingGroupSpec
+		skip    []string
+		wantErr string
+	}{
+		{"nothing skipped validates every group", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), nil, "bad: illegal_field found in config"},
+		{"unchanged group is skipped", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"bad"}, ""},
+		{"changed group is validated", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"good"}, "bad: illegal_field found in config"},
+		{"provider not enabled fails even when skipped", group(iface.ComputeProviderTypeTestInvoke, okConfig), []string{"bad"}, "bad: Could not instantiate compute provider"},
+	}
+	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			activities := NewActivities(ns, NewTestDynamicConfigCollection(), nil, nil)
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivity(activities.ValidateSpec)
+
+			_, err := env.ExecuteActivity(activities.ValidateSpec, &ValidateSpecRequest{
+				Spec: &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]iface.ScalingGroupSpec{
+					"good": group(iface.ComputeProviderTypeTestWorkerSet, okConfig),
+					"bad":  tc.bad,
+				}},
+				ScalingGroupsToSkipProviderValidation: tc.skip,
+			})
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
 }

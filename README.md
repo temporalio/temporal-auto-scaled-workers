@@ -11,7 +11,7 @@ Each WCI manages a single deployment version (deployment name + build ID). It:
 3. Applies a configurable scaling algorithm to decide when to act
 4. Invokes workers on the configured compute provider
 
-Multiple **scaling groups** can be defined per WCI, each mapping a set of task queue types (workflow, activity, nexus) to a compute provider and scaling algorithm. One group can act as a catch-all for task types not claimed by other groups.
+Multiple **scaling groups** can be defined per WCI, each mapping a set of task queue types (workflow, activity, nexus), and optionally regions, to a compute provider and scaling algorithm. A group without task types acts as a catch-all, and a group scoped to regions is only used by a worker controller whose regionId is one of them.
 
 ## Supported Compute Providers
 
@@ -22,7 +22,8 @@ Multiple **scaling groups** can be defined per WCI, each mapping a set of task q
 | AWS AgentCore | `aws-agentcore` | Invoke (one-off) |
 | AWS ECS | `aws-ecs` | Worker set (managed scaling) |
 | GCP Cloud Run | `gcp-cloud-run` | Worker set |
-| Kubernetes | `k8s` | Worker set |
+| Modal Functions | `modal-function` | Invoke (one-off) |
+| Kubernetes | `k8s` | Worker set (dev/test only) |
 | Subprocess | `subprocess` | Invoke (dev/test only) |
 
 **Invoke** providers are called once per scaling event to start a short-lived worker or publish an activation notification. The `aws-sns` provider publishes a JSON message to an SNS topic; the subscriber is responsible for activating a worker and polling the matching Temporal task queue. Only `topic_arn` is required. By default, SNS uses the subscriber's local AWS credentials. For cross-account access, optionally configure `role` and, when required by that role's trust policy, `role_external_id`.
@@ -31,6 +32,8 @@ The SNS payload is represented by the exported Go type `computeprovider.AWSSNSWo
 **Worker-set** providers manage a persistent pool whose size is adjusted up or down.
 
 The development-only subprocess provider accepts an optional positive Go duration string as `config.timeout` (for example, `"30m"` or `"1h"`). It defaults to `"1m"`.
+
+Dev/test-only providers are excluded by default; build with `-tags computeprovider_k8s` or `-tags computeprovider_subprocess` to include them.
 
 ## Supported Scaling Algorithms
 
@@ -51,6 +54,10 @@ The development-only subprocess provider accepts an optional positive Go duratio
 | `WorkerControllerAWSIntermediaryRoles` | `[]` | IAM role chain for AWS STS |
 | `WorkerControllerGCPIntermediaryServiceAccounts` | `[]` | Service account chain for GCP |
 | `WorkerControllerAWSRequireRoleAndExternalID` | `true` | Enforce role + external ID on AWS configs |
+| `WorkerControllerModalCredentialReloadLimit` | `2` | Re-reads of a grant Modal rejected before a cooldown |
+| `WorkerControllerModalCredentialReloadCooldownSeconds` | `900` | Cooldown after the reload limit |
+| `WorkerControllerModalCredentialMaxAgeSeconds` | `3600` | Age at which cached credentials are checked for a newer grant |
+| `WorkerControllerModalClientIdleTimeoutSeconds` | `1800` | How long an unused Modal connection stays open |
 
 ## Spec Format
 
@@ -95,6 +102,18 @@ A WCI spec is a map of named scaling groups:
         }
       }
     },
+    "workflows-west": {
+      "task_types": ["WORKFLOW"],
+      "region_ids": ["aws-us-west-2"],
+      "compute": {
+        "provider_type": "aws-lambda",
+        "config": {
+          "arn": "arn:aws:lambda:us-west-2:123456789012:function:my-worker",
+          "role": "arn:aws:iam::123456789012:role/temporal-wci",
+          "role_external_id": "my-external-id"
+        }
+      }
+    },
     "activities": {
       "task_types": ["ACTIVITY", "NEXUS"],
       "compute": {
@@ -111,7 +130,36 @@ A WCI spec is a map of named scaling groups:
 }
 ```
 
-A group with no `task_types` acts as a catch-all for any task type not claimed by another group. At most one catch-all group is allowed. The `scaling` block is optional; omitting it leaves the group with the default scaling configuration for the given compute provider.
+Each group covers a set of `task_types`, or none to act as a catch-all, and optionally `region_ids`.
+A group with `region_ids` is only used by a worker controller whose regionId is one of them, which in a replicated namespace is where the namespace is active; groups without them apply in any region.
+In the example above, workflow tasks use the `us-west-2` Lambda while the namespace is active in `aws-us-west-2`, and the `us-east-1` Lambda anywhere else.
+The worker controller gets its region from a `*client.StaticConfig` that the server it runs in provides through fx; without one, specs that set `region_ids` are rejected.
+
+For each task type, the serving group is the first match in this order:
+
+1. A group whose `region_ids` include the worker controller's regionId and that lists the task type
+2. The catch-all group whose `region_ids` include the worker controller's regionId
+3. A group without `region_ids` that lists the task type
+4. The catch-all group without `region_ids`
+
+Within each region, and among groups without `region_ids` (including the catch-all group without any region set), a task type may appear in at most one group and at most one group may be a catch-all. A catch-all must serve at least one task type where it applies, so a spec whose other groups list workflow, activity and nexus everywhere the catch-all applies is rejected. Every region that some group lists must serve the same task types, so a failover can't leave a task type without compute. The `scaling` block is optional; omitting it leaves the group with the default scaling configuration for the given compute provider.
+
+### `modal-function` compute provider config
+
+| Key | Required | Description |
+|---|---|---|
+| `app_name` | yes | Deployed Modal App name |
+| `function_name` | yes | Function in the App that runs a worker |
+| `environment` | yes | Modal environment the App is deployed in |
+| `workspace_id` | no | Modal workspace to use when the host supplies per-workspace credentials |
+| `version` | no | Pins a deployed App version; omitted uses the latest deployment |
+
+Modal Functions are invoke-based, so they pair with the `no-sync` algorithm.
+
+#### Credentials
+
+The Modal SDK finds its own credentials: `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or `~/.modal.toml`. Functions run in the workspace those credentials belong to.
+A host can instead supply Modal OAuth credentials (client ID, signing key and refresh token) per namespace and workspace by replacing the `modal.SecretSource` in the fx graph with `fx.Decorate`; only then is `workspace_id` used.
 
 ### `no-sync` algorithm config
 
