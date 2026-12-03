@@ -83,6 +83,7 @@ const (
 	SkipReasonTagName          = "skip_reason"
 	ActivityErrorTypeTagName   = "activity_error_type"
 	PathTagName                = "path"
+	SessionTagName             = "session"
 )
 
 // ComputeProviderNone is the sentinel compute_provider tag value used when a
@@ -198,3 +199,17 @@ const (
 	PathTaskAdd                          = "task_add"
 	PathPullStats                        = "pull_stats"
 )
+
+// Values of the `session` tag.
+const (
+	SessionTagValueTrue  = "true"
+	SessionTagValueFalse = "false"
+)
+
+// SessionTagValue returns the `session` tag value for a session (true) or version (false) WCI.
+func SessionTagValue(isSession bool) string {
+	if isSession {
+		return SessionTagValueTrue
+	}
+	return SessionTagValueFalse
+}
