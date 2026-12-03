@@ -28,6 +28,7 @@ import (
 const (
 	testRegionEast = "aws-us-east-1"
 	testRegionWest = "aws-us-west-2"
+	testRegionGCP  = "gcp-us-central1"
 )
 
 var (
@@ -566,8 +567,9 @@ func TestValidateSpecRejectsRegionIdsWithoutRegionID(t *testing.T) {
 }
 
 const (
-	cellEast = "test-us-east-1"
-	cellWest = "test-us-west-2"
+	cellEast    = "test-us-east-1"
+	cellWest    = "test-us-west-2"
+	cellCentral = "test-gcp-us-central1"
 )
 
 func newTestNamespace(t *testing.T, clusters ...string) *namespace.Namespace {
@@ -778,4 +780,101 @@ func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
 	got := fresh.specWarnings(testLogger(), spec)
 	require.Len(t, got, 1)
 	require.Contains(t, got[0], "regionId "+testRegionWest+": the namespace has a replica there")
+}
+
+func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
+	awsAndGCPCells := map[string]string{cellEast: testRegionEast, cellCentral: testRegionGCP}
+	sameCloudCells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
+
+	tests := []struct {
+		name        string
+		provider    iface.ComputeProviderType
+		clusters    []string
+		cellRegions map[string]string
+		want        bool
+	}{
+		{"single cluster in the provider's cloud", iface.ComputeProviderTypeAWSLambda, []string{cellEast}, awsAndGCPCells, true},
+		{"two clusters in the same cloud", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellWest}, sameCloudCells, true},
+		{"aws provider with a gcp replica", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"gcp provider with an aws replica", iface.ComputeProviderTypeGCPCloudRun, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"agentcore with a gcp replica", iface.ComputeProviderTypeAWSAgentCore, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"provider that is not cloud-bound", iface.ComputeProviderTypeTestWorkerSet, []string{cellEast, cellCentral}, awsAndGCPCells, true},
+		{"modal spans both clouds", iface.ComputeProviderTypeModalFunction, []string{cellEast, cellCentral}, awsAndGCPCells, true},
+		{"an untagged cell skips the check", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, map[string]string{cellEast: testRegionEast, cellCentral: ""}, true},
+		{"no cluster metadata skips the check", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, nil, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewActivities(
+				newTestNamespace(t, tc.clusters...), nil, nil,
+				&client.StaticConfig{RegionID: testRegionEast},
+				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
+				nil,
+			)
+			assert.Equal(t, tc.want, a.isProviderEnabledAcrossNamespaceClusters(tc.provider))
+		})
+	}
+}
+
+func TestIsProviderEnabledAcrossNamespaceClustersRejectsAnUnreadableNamespace(t *testing.T) {
+	a := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast},
+		newTestClusterMetadata(t, cellEast, map[string]string{cellEast: testRegionEast}), nil)
+	assert.False(t, a.isProviderEnabledAcrossNamespaceClusters(iface.ComputeProviderTypeAWSLambda))
+}
+
+func TestValidateSpecRejectsProviderNotEnabledAcrossClusters(t *testing.T) {
+	runValidate := func(t *testing.T, cellRegions map[string]string, group iface.ScalingGroupSpec) error {
+		t.Helper()
+		activities := NewActivities(
+			newTestNamespace(t, cellEast, cellCentral),
+			dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+				client.WorkerControllerEnabledComputeProviders.Key(): []string{
+					string(iface.ComputeProviderTypeAWSLambda),
+					string(iface.ComputeProviderTypeTestWorkerSet),
+				},
+			}, log.NewNoopLogger()), nil,
+			&client.StaticConfig{RegionID: testRegionEast},
+			newTestClusterMetadata(t, cellEast, cellRegions),
+			nil,
+		)
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivity(activities.ValidateSpec)
+		_, err := env.ExecuteActivity(activities.ValidateSpec, &ValidateSpecRequest{
+			Spec: &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]iface.ScalingGroupSpec{"group": group}},
+		})
+		return err
+	}
+	tagged := map[string]string{cellEast: testRegionEast, cellCentral: testRegionGCP}
+	wantErr := "group: compute provider 'aws-lambda' is not enabled across all of the namespace's clusters"
+
+	t.Run("rejects a provider the gcp replica cannot run", func(t *testing.T) {
+		err := runValidate(t, tagged, scalingGroup())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), wantErr)
+	})
+
+	// Every cluster has to be able to run it, so scoping the group to its own cloud does not help.
+	t.Run("rejects it even when scoped to its own cloud", func(t *testing.T) {
+		err := runValidate(t, tagged, scalingGroup(testRegionEast))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), wantErr)
+	})
+
+	t.Run("accepts a provider that is not cloud-bound", func(t *testing.T) {
+		group := scalingGroup(testRegionEast)
+		group.Compute.ProviderType = iface.ComputeProviderTypeTestWorkerSet
+
+		err := runValidate(t, tagged, group)
+		assert.NoError(t, err)
+	})
+
+	// An untagged cell leaves the replica clouds unknown, so validation falls through to the
+	// provider's own config check, which only speaks for this cell.
+	t.Run("an untagged cell skips the check", func(t *testing.T) {
+		err := runValidate(t, map[string]string{cellEast: testRegionEast, cellCentral: ""}, scalingGroup())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "not enabled across")
+	})
 }

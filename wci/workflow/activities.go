@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -238,6 +239,11 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
 			return nil, temporal.NewApplicationError(fmt.Sprintf("%s: Could not instantiate compute provider with type '%s'", key, entry.Compute.ProviderType), "InvalidArgument")
 		}
+
+		if !a.isProviderEnabledAcrossNamespaceClusters(entry.Compute.ProviderType) {
+			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
+			return nil, temporal.NewApplicationError(fmt.Sprintf("%s: compute provider '%s' is not enabled across all of the namespace's clusters", key, entry.Compute.ProviderType), "InvalidArgument")
+		}
 		logger.Debug("Validating compute provider", "scaling_group_name", key, "compute_provider_type", entry.Compute.ProviderType)
 		config := map[string]any{}
 		if err := sdk.PreferProtoDataConverter.FromPayload(entry.Compute.Config, &config); err != nil {
@@ -317,6 +323,24 @@ func (a *Activities) clusterRegionIds(clusters []string) []string {
 		}
 	}
 	return regionIds
+}
+
+// isProviderEnabledAcrossNamespaceClusters reports whether the provider can run on every cloud the namespace replicates to.
+// When we do not have the cloud information available for all of the clusters (a.clusterRegionIds returns nil), we skip this validation.
+func (a *Activities) isProviderEnabledAcrossNamespaceClusters(providerType iface.ComputeProviderType) bool {
+	ns := a.currentNamespace()
+	if ns == nil {
+		// Without the namespace there is no way to tell, so reject rather than let an unsupported
+		// config through.
+		return false
+	}
+	for _, regionId := range a.clusterRegionIds(ns.ClusterNames(namespace.EmptyBusinessID)) {
+		// Cells have a regionId tag set as "<cloud>-<region>".
+		if cloud, _, hasCloud := strings.Cut(regionId, "-"); hasCloud && !providerType.EnabledOnCloud(cloud) {
+			return false
+		}
+	}
+	return true
 }
 
 // specWarnings reports concerns that do not make a spec invalid: a regionId the namespace has a
