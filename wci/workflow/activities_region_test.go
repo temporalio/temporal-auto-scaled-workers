@@ -768,18 +768,3 @@ func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Contains(t, got[0], "regionId "+testRegionWest+": the namespace has a replica there")
 }
-
-func TestRegionIDPrefersClusterTag(t *testing.T) {
-	tagged := newTestClusterMetadata(t, cellEast, map[string]string{cellEast: testRegionEast})
-	untagged := newTestClusterMetadata(t, cellEast, map[string]string{cellEast: ""})
-
-	require.Equal(t, testRegionEast,
-		NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: "stale-from-env"}, tagged, nil).regionID(),
-		"the cell tag wins over REGION_ID")
-	require.Equal(t, "aws-us-east-1",
-		NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: "aws-us-east-1"}, untagged, nil).regionID(),
-		"a cell without the tag still falls back to REGION_ID")
-	require.Empty(t,
-		NewActivities(nil, nil, nil, nil, untagged, nil).regionID(),
-		"neither source set")
-}

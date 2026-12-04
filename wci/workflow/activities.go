@@ -492,12 +492,6 @@ func (a *Activities) InvokeWorkersToRegisterTaskQueues(ctx context.Context, req 
 
 // regionID returns the regionId set for this worker controller instance, or "" if none is set.
 func (a *Activities) regionID() string {
-	if a.clusterMetadata != nil {
-		currentClusterInfo := a.clusterMetadata.GetAllClusterInfo()[a.clusterMetadata.GetCurrentClusterName()]
-		if id := currentClusterInfo.Tags[clusterRegionIDTag]; id != "" {
-			return id
-		}
-	}
 	if a.staticConfig == nil {
 		return ""
 	}
