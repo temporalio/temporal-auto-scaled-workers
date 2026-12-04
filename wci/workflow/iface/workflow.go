@@ -43,6 +43,12 @@ const (
 	ErrInstanceDeleted    = "worker deployment deleted" // returned in the race condition that the deployment is deleted but the workflow is not yet closed.
 	ErrLongHistory        = "errLongHistory"            // update is not accepted until CaN happens. client should retry
 	ErrFailedPrecondition = "FailedPrecondition"
+	// ErrSessionModeNotSupported is returned when a session WCI runs with a workflow version
+	// that predates session mode.
+	ErrSessionModeNotSupported = "SessionModeNotSupported"
+	// ErrSessionInstanceReadOnly is returned for updates that a session WCI does not accept
+	// because its config comes from the parent version WCI.
+	ErrSessionInstanceReadOnly = "SessionInstanceReadOnly"
 
 	// ValidationResult values
 	ValidationResultSuccess ValidationResult = "success"
@@ -111,6 +117,11 @@ type (
 
 		// ValidationStatus holds the result of the last validation.
 		ValidationStatus *ValidationStatus `json:"validation_state,omitempty"`
+
+		// LastNoSyncSignalTime is when the session WCI last processed a no-sync task-add
+		// signal (or started). The session WCI completes once it has been idle for the
+		// configured idle timeout; carried across continue-as-new. Only used by session WCIs.
+		LastNoSyncSignalTime *timestamppb.Timestamp `json:"last_no_sync_signal_time,omitempty"`
 	}
 
 	QueryDescribeWorkerControllerInstanceResponse struct {
@@ -176,6 +187,8 @@ type (
 		DeploymentName string                 `json:"deployment_name,omitempty"`
 		BuildId        string                 `json:"build_id,omitempty"`
 		CreateTime     *timestamppb.Timestamp `json:"create_time,omitempty"`
+		// SessionID is only set for session WCIs.
+		SessionID string `json:"session_id,omitempty"`
 	}
 )
 

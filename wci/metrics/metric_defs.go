@@ -1,6 +1,9 @@
 package metrics
 
-import "go.temporal.io/server/common/metrics"
+import (
+	sdkclient "go.temporal.io/sdk/client"
+	"go.temporal.io/server/common/metrics"
+)
 
 var (
 	InstanceCreated = metrics.NewCounterDef(
@@ -107,6 +110,8 @@ const (
 	ErrorTypeLockFailure                           ErrorType = "lock_failure"
 	ErrorTypeBuildUpdatedSpecFailure               ErrorType = "build_updated_spec_failure"
 	ErrorTypeInvalidSpec                           ErrorType = "invalid_spec"
+	ErrorTypeSessionParentQueryFailed              ErrorType = "session_parent_query_failed"
+	ErrorTypeSessionModeNotSupported               ErrorType = "session_mode_not_supported"
 	// ErrorTypeActivityError is the coarse bucket used at workflow-side activity-execution failure sites, paired with
 	// the activity_error_type tag for sub-classification.
 	ErrorTypeActivityError        ErrorType = "activity_error"
@@ -157,6 +162,10 @@ const (
 	SkippedReasonNoSourceRequest        SkippedReason = "no_source_request"
 	SkippedReasonTaskTypeMismatch       SkippedReason = "task_type_mismatch"
 	SkippedReasonQueueFull              SkippedReason = "queue_full"
+	// Session WCI skip reasons.
+	SkippedReasonSessionParentUnavailable  SkippedReason = "session_parent_unavailable"
+	SkippedReasonSessionNotSupportedBySpec SkippedReason = "session_not_supported_by_spec"
+	SkippedReasonSessionSyncOnly           SkippedReason = "session_sync_only"
 	// SkippedReasonNone is the sentinel used when a metric's fixed tag schema requires the
 	// skip_reason tag on a non-skip path.
 	SkippedReasonNone SkippedReason = "none"
@@ -182,6 +191,8 @@ const (
 	ActivityTypeValidateSpec                      ActivityType = "validate_spec"
 	ActivityTypePullStats                         ActivityType = "pull_stats"
 	ActivityTypeHandleDeferredScalingDecision     ActivityType = "handle_deferred_scaling_decision"
+	ActivityTypeInitSessionFromParent             ActivityType = "init_session_from_parent"
+	ActivityTypeRefreshSessionSpec                ActivityType = "refresh_session_spec"
 )
 
 const (
@@ -194,6 +205,9 @@ const (
 	OperationTypeInvokeWorker            = "invoke_worker"
 	OperationTypeUpdateWorkerSetSize     = "update_worker_set_size"
 	OperationTypeDeferredScalingDecision = "deferred_scaling_decision"
+	OperationTypeSessionInit             = "session_init"
+	OperationTypeSessionSpecRefresh      = "session_spec_refresh"
+	OperationTypeSessionIdle             = "session_idle"
 	ScaleUpTriggerTypeMetricsPoll        = "metrics_poll"
 	ScaleUpTriggerTypeTaskAdd            = "task_add"
 	PathTaskAdd                          = "task_add"
@@ -212,4 +226,10 @@ func SessionTagValue(isSession bool) string {
 		return SessionTagValueTrue
 	}
 	return SessionTagValueFalse
+}
+
+// WithSessionTag tags an SDK metrics handler (workflow or activity context) with whether
+// the metrics belong to a session WCI, so session and version WCIs can be told apart.
+func WithSessionTag(h sdkclient.MetricsHandler, isSession bool) sdkclient.MetricsHandler {
+	return h.WithTags(map[string]string{SessionTagName: SessionTagValue(isSession)})
 }

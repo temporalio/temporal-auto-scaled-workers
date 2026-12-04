@@ -14,6 +14,7 @@ type (
 		fx.In
 		ClientFactory sdk.ClientFactory
 		StaticConfig  *client.StaticConfig `optional:"true"`
+		WCIClient     client.Client
 	}
 
 	fxResult struct {
@@ -31,6 +32,6 @@ func NewResult(
 	params componentDeps,
 ) fxResult {
 	return fxResult{
-		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig),
+		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig, params.WCIClient),
 	}
 }
