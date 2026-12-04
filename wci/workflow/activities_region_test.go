@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/auto-scaled-workers/wci/client"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
+	sdklog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/testsuite"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -583,6 +584,16 @@ func newTestNamespace(t *testing.T, clusters ...string) *namespace.Namespace {
 	)
 }
 
+// testLogger drops what specWarnings logs; these tests assert on the warnings it returns.
+type testNopLogger struct{}
+
+func (testNopLogger) Debug(string, ...any) {}
+func (testNopLogger) Info(string, ...any)  {}
+func (testNopLogger) Warn(string, ...any)  {}
+func (testNopLogger) Error(string, ...any) {}
+
+func testLogger() sdklog.Logger { return testNopLogger{} }
+
 // newTestClusterMetadata tags each cell with its regionId, as the cell config does.
 // An empty value leaves the cell untagged.
 func newTestClusterMetadata(t *testing.T, current string, regionIds map[string]string) cluster.Metadata {
@@ -730,7 +741,7 @@ func TestComputeConfigWarnings(t *testing.T) {
 				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
 				nil,
 			)
-			got := a.specWarnings(&iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups})
+			got := a.specWarnings(testLogger(), &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups})
 
 			if tc.wantNone {
 				require.Empty(t, got)
@@ -760,11 +771,11 @@ func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
 
 	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast},
 		newTestClusterMetadata(t, cellEast, cells), nil)
-	require.Empty(t, stale.specWarnings(spec), "the startup namespace has one cell, so nothing is uncovered")
+	require.Empty(t, stale.specWarnings(testLogger(), spec), "the startup namespace has one cell, so nothing is uncovered")
 
 	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast},
 		newTestClusterMetadata(t, cellEast, cells), registry)
-	got := fresh.specWarnings(spec)
+	got := fresh.specWarnings(testLogger(), spec)
 	require.Len(t, got, 1)
 	require.Contains(t, got[0], "regionId "+testRegionWest+": the namespace has a replica there")
 }

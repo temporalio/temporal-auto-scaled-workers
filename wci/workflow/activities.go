@@ -23,6 +23,7 @@ import (
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
+	sdklog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -280,7 +281,7 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 	}
 
 	recordSuccess()
-	return &ValidateSpecActivityResponse{Warnings: a.specWarnings(req.Spec)}, nil
+	return &ValidateSpecActivityResponse{Warnings: a.specWarnings(logger, req.Spec)}, nil
 }
 
 // currentNamespace re-reads the namespace: the one captured when this worker started does not
@@ -322,9 +323,10 @@ func (a *Activities) clusterRegionIds(clusters []string) []string {
 // replica in that no scaling group serves, a group scoped to a regionId where the namespace never
 // runs, and a group not scoped to any regionId that could become the group that serves a future
 // replica unintentionally.
-func (a *Activities) specWarnings(spec *iface.WorkerControllerInstanceSpec) []string {
+func (a *Activities) specWarnings(logger sdklog.Logger, spec *iface.WorkerControllerInstanceSpec) []string {
 	ns := a.currentNamespace()
 	if ns == nil || spec == nil {
+		logger.Warn("Skipping spec warning evaluation, no namespace or spec to check against")
 		return nil
 	}
 	clusters := ns.ClusterNames(namespace.EmptyBusinessID)
@@ -350,6 +352,7 @@ func (a *Activities) specWarnings(spec *iface.WorkerControllerInstanceSpec) []st
 
 	nsRegionIds := a.clusterRegionIds(clusters)
 	if len(nsRegionIds) == 0 {
+		logger.Warn("Skipping the regionId coverage warnings, not every cluster of the namespace has a region-id tag", "clusters", clusters)
 		return warnings
 	}
 
