@@ -75,6 +75,20 @@ var validComputeProviderTypes = map[string]ComputeProviderType{
 	string(ComputeProviderTypeTestWorkerSet): ComputeProviderTypeTestWorkerSet,
 }
 
+// enabledCloudsPerComputeProvider is the list of clouds where each provider is supported. A provider absent
+// from the map is not tied to any cloud, so it is never rejected: subprocess and k8s run anywhere.
+var enabledCloudsPerComputeProvider = map[ComputeProviderType][]string{
+	ComputeProviderTypeAWSLambda:     {"aws"},
+	ComputeProviderTypeAWSAgentCore:  {"aws"},
+	ComputeProviderTypeGCPCloudRun:   {"gcp"},
+	ComputeProviderTypeModalFunction: {"aws", "gcp"},
+}
+
+func (t ComputeProviderType) EnabledOnCloud(cloud string) bool {
+	clouds, listed := enabledCloudsPerComputeProvider[t]
+	return !listed || cloud == "" || slices.Contains(clouds, cloud)
+}
+
 var validScalingAlgorithmTypes = map[string]ScalingAlgorithmType{
 	string(ScalingAlgorithmNoSync):    ScalingAlgorithmNoSync,
 	string(ScalingAlgorithmRateBased): ScalingAlgorithmRateBased,
