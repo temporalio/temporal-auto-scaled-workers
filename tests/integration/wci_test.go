@@ -24,6 +24,7 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/tests/testcore"
 )
@@ -2086,7 +2087,10 @@ func testWCICannotDeleteRampingVersion(t *testing.T) {
 
 // Asserts thats you cannot delete a WDV if it is currently has status DRAINING.
 func testWCICannotDeleteDrainingVersion(t *testing.T) {
-	env := createWCITestEnv(t)
+	// v1 never runs workflows, so with the suite's 1s drainage grace period it
+	// can go DRAINING -> DRAINED before the delete below. Keep it DRAINING.
+	env := createWCITestEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.VersionDrainageStatusVisibilityGracePeriod, time.Minute))
 	ctx := env.Context()
 	cli := env.SdkClient()
 
