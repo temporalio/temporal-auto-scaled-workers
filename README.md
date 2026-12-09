@@ -11,6 +11,8 @@ Each WCI manages a single deployment version (deployment name + build ID). It:
 3. Applies a configurable scaling algorithm to decide when to act
 4. Invokes workers on the configured compute provider
 
+**Session WCIs** (one per single-session sticky queue, started by the matching hook) poll the session's sticky queue instead of the version's task queues: each poll makes one `DescribeTaskQueue` call (`ReportStats`, kind sticky, with the session's normal queue name) per task type the session's scaling groups serve, workflow and activity only, so up to two calls per poll. A poll is skipped (skip reason `session_queue_not_bound`) while no single-session worker is bound to the queue, and session WCIs started by a hook that didn't send the normal queue name don't poll at all (`session_normal_queue_missing`). A poll that sees a backlog resets the session idle timeout (`workercontroller.session.idle_timeout`), the same as a no-sync task-add signal.
+
 Multiple **scaling groups** can be defined per WCI, each mapping a set of task queue types (workflow, activity, nexus), and optionally regions, to a compute provider and scaling algorithm. A group without task types acts as a catch-all, and a group scoped to regions is only used by a worker controller whose regionId is one of them.
 
 ## Supported Compute Providers
