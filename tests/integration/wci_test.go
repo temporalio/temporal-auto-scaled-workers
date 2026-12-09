@@ -2799,3 +2799,52 @@ func invalidTestScalingGroupUpdate() map[string]*computepb.ComputeConfigScalingG
 		"default": invalidTestScalingGroupUpdate,
 	}
 }
+
+// testWCIValidateComputeConfigDryRun validates a config for a version with no WCI yet, which
+// starts a validate workflow and waits on its close event in history.
+func testWCIValidateComputeConfigDryRun(t *testing.T) {
+	// testcore turns raw history on; production leaves it off, which puts events in a different field.
+	t.Run("RawHistory", func(t *testing.T) {
+		runValidateComputeConfigDryRun(t, createWCITestEnv(t))
+	})
+	t.Run("DecodedHistory", func(t *testing.T) {
+		runValidateComputeConfigDryRun(t, createWCITestEnv(t,
+			testcore.WithWorkerService("runs the validate workflow"),
+			testcore.WithDynamicConfig(dynamicconfig.SendRawHistoryBetweenInternalServices, false)))
+	})
+}
+
+func runValidateComputeConfigDryRun(t *testing.T, env *testcore.TestEnv) {
+	cli := env.SdkClient()
+	namespace := env.Namespace().String()
+
+	validate := func(group *computepb.ComputeConfigScalingGroup) error {
+		// Well under the wait loop's own 35s deadline, so a missed close event fails here.
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		_, err := cli.WorkflowService().ValidateWorkerDeploymentVersionComputeConfig(ctx,
+			&workflowservice.ValidateWorkerDeploymentVersionComputeConfigRequest{
+				Namespace: namespace,
+				DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
+					DeploymentName: uuid.NewString(),
+					BuildId:        uuid.NewString(),
+				},
+				ComputeConfigScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{
+					"default": {ScalingGroup: group},
+				},
+				Identity: "test-identity",
+			})
+		return err
+	}
+
+	t.Run("Valid", func(t *testing.T) {
+		require.NoError(t, validate(validUpdatedComputeConfig().GetScalingGroups()["default"]))
+	})
+
+	t.Run("Invalid", func(t *testing.T) {
+		err := validate(invalidTestComputeConfig().GetScalingGroups()["default"])
+		var invalidArg *serviceerror.InvalidArgument
+		require.ErrorAs(t, err, &invalidArg)
+		require.NotContains(t, err.Error(), "deadline exceeded")
+	})
+}
