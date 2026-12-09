@@ -70,6 +70,7 @@ func TestWCISuite(t *testing.T) {
 	t.Run("UpdateVersionComputeConfigNoChange", testWCIUpdateVersionComputeConfigNoChange)
 
 	t.Run("UpdateVersionInvalidComputeConfig", testWCIUpdateVersionInvalidComputeConfig)
+	t.Run("ValidateComputeConfigDryRun", testWCIValidateComputeConfigDryRun)
 	t.Run("VersionInactiveAfterInvoke", testWCIVersionInactiveAfterInvoke)
 	t.Run("WorkerSetCreateVersionInvalidComputeConfig", testWCIWorkerSetCreateVersionInvalidComputeConfig)
 	t.Run("WorkerSetIncompatibleWithNoSync", testWCIWorkerSetIncompatibleWithNoSync)
