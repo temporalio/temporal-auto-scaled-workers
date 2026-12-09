@@ -92,7 +92,11 @@ func startWorkflowAndWait(
 			return err
 		}
 
-		events := resp.GetHistory().GetEvents()
+		// History returns events in Response.History; the top-level field is only set for raw history.
+		events := resp.GetResponse().GetHistory().GetEvents()
+		if len(events) == 0 {
+			events = resp.GetHistory().GetEvents()
+		}
 		if len(events) > 0 {
 			// the very last event is the one we are looking for
 			event := events[len(events)-1]
@@ -123,6 +127,10 @@ func startWorkflowAndWait(
 		}
 
 		nextPageToken = resp.GetResponse().GetNextPageToken()
+		if nextPageToken == nil {
+			// Closed, but no readable close event; polling again would spin.
+			return serviceerror.NewInternalf("workflow for request %s closed without a readable close event", requestID)
+		}
 	}
 }
 
