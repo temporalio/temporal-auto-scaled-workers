@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -114,12 +116,21 @@ type (
 
 		Spec          *iface.WorkerControllerInstanceSpec     `json:"spec"`
 		ScalingStatus map[string]iface.ScalingAlgorithmStatus `json:"scaling_status"`
+
+		// SessionQueue and SessionNormalQueue are set for session WCIs. Stats then come from
+		// the session sticky queue instead of the version's task queues.
+		SessionQueue       string `json:"session_queue,omitempty"`
+		SessionNormalQueue string `json:"session_normal_queue,omitempty"`
 	}
 
 	PullStatsActivityResponse struct {
 		UpdatedScalingStatus map[string]iface.ScalingAlgorithmStatus `json:"scaling_status"`
 		Actions              []scalingalgorithm.ScalingAction        `json:"actions,omitempty"`
 		NextPollSeconds      uint32                                  `json:"next_poll_seconds"`
+		// SkipReason is set when the poll was skipped without processing any stats.
+		SkipReason wcimetrics.SkippedReason `json:"skip_reason,omitempty"`
+		// BacklogObserved is true when the pulled stats showed a backlog on any task type.
+		BacklogObserved bool `json:"backlog_observed,omitempty"`
 	}
 
 	InvokeWorkersToRegisterTaskQueuesRequest struct {
@@ -629,10 +640,38 @@ func (a *Activities) PullStats(ctx context.Context, req *PullStatsActivityReques
 		}, nil
 	}
 
-	metricsSnapshot, err := a.pullScalingMetricsSnapshot(ctx, req.NamespaceName, req.DeploymentName, req.DeploymentBuildID)
-	if err != nil {
-		recordError(wcimetrics.ErrorTypeDescribeWorkerDeploymentVersionFailed)
-		return nil, temporal.NewApplicationErrorWithCause(err.Error(), "PullScalingMetricsSnapshotFailed", err)
+	var metricsSnapshot *scalingalgorithm.ScalingMetricsSnapshot
+	var err error
+	if req.SessionQueue != "" {
+		skipped := func(reason wcimetrics.SkippedReason) *PullStatsActivityResponse {
+			recordSkipped(reason)
+			return &PullStatsActivityResponse{
+				UpdatedScalingStatus: req.ScalingStatus,
+				NextPollSeconds:      uint32(maxPollInterval.Seconds()),
+				SkipReason:           reason,
+			}
+		}
+		// Never describe a sticky queue without its normal name: the server would load the
+		// sticky partition with a wrong normal name and break single-session acquisition.
+		if req.SessionNormalQueue == "" {
+			logger.Warn("Session args have no normal task queue name; skipping PullStats", "session_queue", req.SessionQueue)
+			return skipped(wcimetrics.SkippedReasonSessionNormalQueueMissing), nil
+		}
+		metricsSnapshot, err = a.pullSessionScalingMetricsSnapshot(ctx, req.NamespaceName, req.SessionQueue, req.SessionNormalQueue, sessionPollTaskTypes(req.Spec, a.regionID()))
+		if isInvalidArgument(err) {
+			logger.Info("Session sticky queue is not bound to a single-session worker; skipping PullStats", "session_queue", req.SessionQueue, "error", err)
+			return skipped(wcimetrics.SkippedReasonSessionQueueNotBound), nil
+		}
+		if err != nil {
+			recordError(wcimetrics.ErrorTypeDescribeTaskQueueFailed)
+			return nil, temporal.NewApplicationErrorWithCause(err.Error(), "PullScalingMetricsSnapshotFailed", err)
+		}
+	} else {
+		metricsSnapshot, err = a.pullScalingMetricsSnapshot(ctx, req.NamespaceName, req.DeploymentName, req.DeploymentBuildID)
+		if err != nil {
+			recordError(wcimetrics.ErrorTypeDescribeWorkerDeploymentVersionFailed)
+			return nil, temporal.NewApplicationErrorWithCause(err.Error(), "PullScalingMetricsSnapshotFailed", err)
+		}
 	}
 
 	totalBacklog := metricsSnapshot.Workflow.LastBacklogCount +
@@ -726,7 +765,20 @@ func (a *Activities) PullStats(ctx context.Context, req *PullStatsActivityReques
 
 	recordSuccess()
 
-	return &PullStatsActivityResponse{Actions: actions, UpdatedScalingStatus: updatedScalingStatus, NextPollSeconds: uint32(nextPoll.Seconds())}, nil
+	return &PullStatsActivityResponse{
+		Actions:              actions,
+		UpdatedScalingStatus: updatedScalingStatus,
+		NextPollSeconds:      uint32(nextPoll.Seconds()),
+		BacklogObserved:      totalBacklog > 0,
+	}, nil
+}
+
+func isInvalidArgument(err error) bool {
+	if err == nil {
+		return false
+	}
+	var invalidArgument *serviceerror.InvalidArgument
+	return stderrors.As(err, &invalidArgument) || status.Code(err) == codes.InvalidArgument
 }
 
 // getScalingAlgorithmAndConfig resolves the scaling algorithm and config for a ScalingGroupSpec entry.

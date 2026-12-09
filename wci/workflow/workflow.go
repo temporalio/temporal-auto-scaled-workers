@@ -312,8 +312,8 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 			addStatsPullTimer(nextPollDuration)
 		})
 	}
-	// Session WCIs never pull stats; scaling is driven by no-sync task-add signals only.
-	if !d.IsSession() {
+	// Session WCIs pull stats from their sticky queue, which needs the session's normal queue name.
+	if d.sessionPollingEnabled() {
 		if d.useTimerSelector && d.State != nil && d.State.NextPollTime != nil {
 			remaining := d.State.NextPollTime.AsTime().Sub(workflow.Now(ctx))
 			// Past due timer needs to be armed to get the subsequent ones going on.
@@ -688,19 +688,32 @@ func (d *WorkflowRunner) pullStatsAndUpdate(ctx workflow.Context) time.Duration 
 		workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: PullStatsActivityTimeout, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}}),
 		d.a.PullStats,
 		&PullStatsActivityRequest{
-			RequestContext: d.requestContext(),
-			Spec:           d.State.Spec,
-			ScalingStatus:  d.State.ScalingStatus,
+			RequestContext:     d.requestContext(),
+			Spec:               d.State.Spec,
+			ScalingStatus:      d.State.ScalingStatus,
+			SessionQueue:       d.sessionQueue(),
+			SessionNormalQueue: d.sessionNormalQueue(),
 		}).Get(ctx, &resp); err != nil {
 		d.logger.Warn("PullStats activity failed", "error", err)
 
 		d.operationMetric(wcimetrics.OperationTypePullStats).recordActivityError(err)
 
 		return maxPollInterval
+	} else if resp.SkipReason != "" {
+		d.logger.Info("Skipped PullStats", "skip_reason", resp.SkipReason)
+
+		d.operationMetric(wcimetrics.OperationTypePullStats).recordSkipped(resp.SkipReason)
+
+		return time.Duration(resp.NextPollSeconds) * time.Second
 	} else {
 		d.logger.Info("Completed PullStats", "action_count", len(resp.Actions), "next_poll_seconds", resp.NextPollSeconds)
 
 		d.operationMetric(wcimetrics.OperationTypePullStats).recordSuccess()
+
+		// Waiting tasks on the session queue count as session activity for the idle timeout.
+		if d.IsSession() && resp.BacklogObserved {
+			d.updateStateLastSignalTime(ctx)
+		}
 
 		// Apply the updated status before handleActions for consistency between this
 		// and the no-sync-match path
