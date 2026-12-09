@@ -32,11 +32,6 @@ import (
 )
 
 const (
-	// Cluster metadata tag naming a cell's region, in the form a compute config's region_ids
-	// use, e.g. "aws-us-east-1".
-	clusterRegionIDTag = "region-id"
-	clusterCloudTag    = "cloud"
-
 	validateSpecTimeout           = 15 * time.Second
 	startNewWorkerInstanceTimeout = 60 * time.Second
 	updateWorkerSetSizeTimeout    = 60 * time.Second
@@ -303,54 +298,12 @@ func (a *Activities) currentNamespace() *namespace.Namespace {
 	return ns
 }
 
-// clusterRegionIds maps the given cells to the regionIds they run in. Coverage can only be
-// evaluated when every cell carries a regionId tag, so a partial map returns nil: without the
-// full set there is no way to tell missing coverage from a missing tag.
-func (a *Activities) clusterRegionIds(clusters []string) []string {
-	if a.clusterMetadata == nil {
-		return nil
-	}
-	allInfo := a.clusterMetadata.GetAllClusterInfo()
-
-	regionIds := make([]string, 0, len(clusters))
-	for _, c := range clusters {
-		regionId := allInfo[c].Tags[clusterRegionIDTag]
-		if regionId == "" {
-			return nil
-		}
-		if !slices.Contains(regionIds, regionId) {
-			regionIds = append(regionIds, regionId)
-		}
-	}
-	return regionIds
-}
-
-// clusterClouds maps the given cells to the clouds they run in. A partial map returns nil: without
-// the full set there is no way to tell an unsupported cloud from a missing tag.
-func (a *Activities) clusterClouds(clusters []string) []string {
-	if a.clusterMetadata == nil {
-		return nil
-	}
-	allInfo := a.clusterMetadata.GetAllClusterInfo()
-
-	clouds := make([]string, 0, len(clusters))
-	for _, c := range clusters {
-		cloud := allInfo[c].Tags[clusterCloudTag]
-		if cloud == "" {
-			return nil
-		}
-		if !slices.Contains(clouds, cloud) {
-			clouds = append(clouds, cloud)
-		}
-	}
-	return clouds
-}
-
 // isProviderEnabledAcrossNamespaceClusters reports whether the provider can run on every cloud the namespace replicates to.
-// The clouds come from StaticConfig, so leaving them unset skips this validation. It is also skipped when we do not
-// have the cloud information available for all of the clusters (a.clusterClouds returns nil).
+// The clouds and the cloud tag name come from StaticConfig, so leaving either unset skips this validation before any
+// namespace or cluster lookup. It is also skipped when we do not have the cloud information available for all of the
+// clusters (a.clusterClouds returns nil).
 func (a *Activities) isProviderEnabledAcrossNamespaceClusters(logger sdklog.Logger, providerType iface.ComputeProviderType) bool {
-	if a.staticConfig == nil {
+	if a.staticConfig == nil || a.staticConfig.ClusterCloudTag == "" {
 		return true
 	}
 	enabledClouds, validationEnabled := a.staticConfig.EnabledCloudsPerComputeProvider[providerType]

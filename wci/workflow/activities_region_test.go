@@ -567,6 +567,9 @@ func TestValidateSpecRejectsRegionIdsWithoutRegionID(t *testing.T) {
 }
 
 const (
+	clusterRegionIDTag = "region-id"
+	clusterCloudTag    = "cloud"
+
 	cellEast    = "test-us-east-1"
 	cellWest    = "test-us-west-2"
 	cellCentral = "test-gcp-us-central1"
@@ -764,7 +767,7 @@ func TestComputeConfigWarnings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := NewActivities(
 				newTestNamespace(t, tc.clusters...), nil, nil,
-				&client.StaticConfig{RegionID: tc.regionID},
+				&client.StaticConfig{RegionID: tc.regionID, ClusterRegionIDTag: clusterRegionIDTag},
 				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
 				nil,
 			)
@@ -796,11 +799,11 @@ func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
 	}
 	cells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
 
-	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast},
+	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
 		newTestClusterMetadata(t, cellEast, cells), nil)
 	require.Empty(t, stale.specWarnings(testLogger(), spec), "the startup namespace has one cell, so nothing is uncovered")
 
-	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast},
+	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
 		newTestClusterMetadata(t, cellEast, cells), registry)
 	got := fresh.specWarnings(testLogger(), spec)
 	require.Len(t, got, 1)
@@ -840,7 +843,7 @@ func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := NewActivities(
 				newTestNamespace(t, tc.clusters...), nil, nil,
-				&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
+				&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
 				newTestCloudMetadata(t, tc.clusters[0], tc.cellClouds),
 				nil,
 			)
@@ -851,7 +854,7 @@ func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
 
 func TestIsProviderEnabledAcrossNamespaceClustersRejectsAnUnreadableNamespace(t *testing.T) {
 	a := NewActivities(nil, nil, nil,
-		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
+		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
 		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws"}), nil)
 	assert.False(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
 }
@@ -859,7 +862,17 @@ func TestIsProviderEnabledAcrossNamespaceClustersRejectsAnUnreadableNamespace(t 
 func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutConfiguredClouds(t *testing.T) {
 	a := NewActivities(
 		newTestNamespace(t, cellEast, cellCentral), nil, nil,
-		&client.StaticConfig{RegionID: testRegionEast},
+		&client.StaticConfig{RegionID: testRegionEast, ClusterCloudTag: clusterCloudTag},
+		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
+		nil,
+	)
+	assert.True(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
+}
+
+func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutAClusterCloudTagName(t *testing.T) {
+	a := NewActivities(
+		newTestNamespace(t, cellEast, cellCentral), nil, nil,
+		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
 		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
 		nil,
 	)
@@ -877,7 +890,7 @@ func TestValidateSpecRejectsProviderNotEnabledAcrossClusters(t *testing.T) {
 					string(iface.ComputeProviderTypeTestWorkerSet),
 				},
 			}, log.NewNoopLogger()), nil,
-			&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
+			&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
 			newTestCloudMetadata(t, cellEast, cellClouds),
 			nil,
 		)
