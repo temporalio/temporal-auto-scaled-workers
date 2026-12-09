@@ -72,6 +72,13 @@ const (
 	configNoSyncSuppressPollIntervalMsKey     = "suppress_poll_interval_ms"
 	configNoSyncSuppressPollIntervalMsDefault = int64(90_000)
 
+	// configNoSyncInvokePerTaskKey: when true, ProcessTaskAdd emits one InvokeWorker per no-sync task in the
+	// signal (NoSyncMatchSignalsSinceLast) instead of at most one per signal, with no cooloff and no
+	// suppression, so every session-starting task gets its own worker. scale_up_cooloff_ms then only gates
+	// poll-driven scale-ups. It can't be combined with the dispatch-rate epsilon keys (noSyncSuppressionConfigKeys).
+	configNoSyncInvokePerTaskKey     = "invoke_per_task"
+	configNoSyncInvokePerTaskDefault = false
+
 	stateDispatchRateWithinEpsilonSinceKeyFmt = "%s_dispatch_rate_within_epsilon_since_ms"
 	stateSuppressScaleUpUntilKeyFmt           = "%s_suppress_scale_up_until_ms"
 	stateDispatchRefRateKeyFmt                = "%s_dispatch_ref_rate"
@@ -88,6 +95,15 @@ var noSyncValidConfigKeys = map[string]struct{}{
 	configNoSyncScaleUpDispatchRateEpsilonConfirmMsKey: {},
 	configNoSyncSuppressScaleUpMsKey:                   {},
 	configNoSyncSuppressPollIntervalMsKey:              {},
+	configNoSyncInvokePerTaskKey:                       {},
+}
+
+// noSyncSuppressionConfigKeys are rejected when invoke_per_task is set: task-add invokes are never suppressed.
+var noSyncSuppressionConfigKeys = []string{
+	configNoSyncScaleUpDispatchRateEpsilonKey,
+	configNoSyncScaleUpDispatchRateEpsilonConfirmMsKey,
+	configNoSyncSuppressScaleUpMsKey,
+	configNoSyncSuppressPollIntervalMsKey,
 }
 
 var queueTypeName = map[enumspb.TaskQueueType]string{
@@ -144,6 +160,17 @@ func (a *scalingAlgorithmNoSync) ValidateConfig(ctx context.Context, config ifac
 	for k := range config {
 		if _, ok := noSyncValidConfigKeys[k]; !ok {
 			return fmt.Errorf("unknown config key %q for no-sync scaling algorithm", k)
+		}
+	}
+
+	if err := config.ValidateBoolField(configNoSyncInvokePerTaskKey); err != nil {
+		return err
+	}
+	if config.GetBoolField(configNoSyncInvokePerTaskKey, configNoSyncInvokePerTaskDefault) {
+		for _, k := range noSyncSuppressionConfigKeys {
+			if v, ok := config[k]; ok && v != nil {
+				return fmt.Errorf("%s can't be combined with %s: task-add invokes are never suppressed", k, configNoSyncInvokePerTaskKey)
+			}
 		}
 	}
 
@@ -230,6 +257,10 @@ func (a *scalingAlgorithmNoSync) ProcessTaskAdd(ctx context.Context, config ifac
 		}
 	}
 
+	if config.GetBoolField(configNoSyncInvokePerTaskKey, configNoSyncInvokePerTaskDefault) {
+		return processTaskAddInvokePerTask(updatedState, event), nil
+	}
+
 	throttledCount := 0
 	if !event.IsSyncMatch || event.NoSyncMatchSignalsSinceLast > 0 {
 		cooloffMs := config.GetInt64Field(configNoSyncScaleUpCooloffMsKey, configNoSyncScaleUpCooloffMsDefault)
@@ -256,6 +287,26 @@ func (a *scalingAlgorithmNoSync) ProcessTaskAdd(ctx context.Context, config ifac
 	}
 
 	return &TaskAddResponse{Actions: actions, Status: updatedState, ThrottledCount: throttledCount}, nil
+}
+
+// processTaskAddInvokePerTask emits one InvokeWorker per no-sync task (NoSyncMatchSignalsSinceLast), with no cap,
+// cooloff or suppression. A no-sync signal that carries no count still stands for the task that fired it, so it
+// gets one invoke. A sync-only signal emits nothing: a worker already took the task.
+func processTaskAddInvokePerTask(updatedState iface.ScalingAlgorithmStatus, event iface.SignalTaskAddRequest) *TaskAddResponse {
+	invokes := event.NoSyncMatchSignalsSinceLast
+	if !event.IsSyncMatch && invokes <= 0 {
+		invokes = 1
+	}
+
+	actions := []ScalingAction{}
+	for range invokes {
+		actions = append(actions, ScalingAction{Action: ActionTypeInvokeWorker})
+	}
+	if len(actions) > 0 {
+		// Shared with ProcessMetricsPoll so poll-driven cooloff and lifetime refresh count these invokes.
+		updatedState[stateLastScaleUpTimestampKey] = time.Now().UnixMilli()
+	}
+	return &TaskAddResponse{Actions: actions, Status: updatedState}
 }
 
 func (a *scalingAlgorithmNoSync) ProcessDeferredScalingDecision(_ context.Context, _ iface.ScalingAlgorithmConfig, priorState iface.ScalingAlgorithmStatus, _ iface.SignalTaskAddRequest, _ ScalingMetricsSnapshotGetter) (*TaskAddResponse, error) {
