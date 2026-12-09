@@ -155,6 +155,7 @@ func (th *taskHookImpl) processVersionTaskAdd(ctx context.Context, event *hooks.
 		IsSyncMatch:                 event.IsSyncMatch,
 		NoSyncMatchSignalsSinceLast: noSyncMatchBatchCount,
 		SyncMatchSignalsSinceLast:   syncMatchBatchCount,
+		LoadedSingleSessionQueues:   event.LoadedSingleSessionQueues,
 	}
 
 	if err := th.client.SignalTaskAddEvent(ctx, th.namespace, event.DeploymentVersion, request); err != nil {
@@ -213,6 +214,7 @@ func (th *taskHookImpl) processSessionTaskAdd(ctx context.Context, event *hooks.
 		IsSyncMatch:                 event.IsSyncMatch,
 		NoSyncMatchSignalsSinceLast: noSyncMatchBatchCount,
 		SyncMatchSignalsSinceLast:   syncMatchBatchCount,
+		LoadedSingleSessionQueues:   event.LoadedSingleSessionQueues,
 	}
 
 	if err := th.client.NotifySessionTaskAdd(ctx, th.namespace, version, session, request); err != nil {
