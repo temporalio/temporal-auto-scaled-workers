@@ -91,6 +91,9 @@ type (
 		SessionID string `json:"session_id,omitempty"`
 		// SessionQueue is the session sticky task queue name.
 		SessionQueue string `json:"session_queue,omitempty"`
+		// SessionNormalQueue is the normal task queue name the session sticky queue belongs to.
+		// Describing the sticky queue needs it. Optional: empty when sent by an older hook.
+		SessionNormalQueue string `json:"session_normal_queue,omitempty"`
 	}
 
 	WorkerControllerInstanceLocalState struct {

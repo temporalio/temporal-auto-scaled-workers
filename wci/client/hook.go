@@ -203,8 +203,9 @@ func (th *taskHookImpl) processSessionTaskAdd(ctx context.Context, event *hooks.
 	}
 
 	session := &iface.WorkerControllerInstanceSessionArgs{
-		SessionID:    sessionID,
-		SessionQueue: th.stickyQueueName,
+		SessionID:          sessionID,
+		SessionQueue:       th.stickyQueueName,
+		SessionNormalQueue: th.taskQueueName,
 	}
 	request := &iface.SignalTaskAddRequest{
 		TaskQueueName:               th.stickyQueueName,
