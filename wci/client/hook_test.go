@@ -355,7 +355,11 @@ func TestProcessTaskAdd_StickySessionSignalsWithStart(t *testing.T) {
 	call := client.sessionCalls[0]
 	require.Equal(t, "test-deployment", call.version.GetDeploymentName())
 	require.Equal(t, "build-1", call.version.GetBuildId())
-	require.Equal(t, &iface.WorkerControllerInstanceSessionArgs{SessionID: "session-1", SessionQueue: testStickyQueue}, call.session)
+	require.Equal(t, &iface.WorkerControllerInstanceSessionArgs{
+		SessionID:          "session-1",
+		SessionQueue:       testStickyQueue,
+		SessionNormalQueue: "test-tq",
+	}, call.session)
 	require.Equal(t, &iface.SignalTaskAddRequest{
 		TaskQueueName:               testStickyQueue,
 		TaskQueueType:               enumspb.TASK_QUEUE_TYPE_WORKFLOW,
