@@ -68,7 +68,7 @@ var (
 	// Emitted by the WCI client when a new-instance is created.
 	NamespaceInstanceCount = metrics.NewGaugeDef(
 		"worker_controller_instance_namespace_count",
-		metrics.WithDescription("The number of running worker controller instances in the namespace."))
+		metrics.WithDescription("The number of worker controller instances in the namespace."))
 	NamespaceInstanceLimit = metrics.NewGaugeDef(
 		"worker_controller_instance_namespace_limit",
 		metrics.WithDescription("The workercontroller.maxInstances value for the namespace."))
