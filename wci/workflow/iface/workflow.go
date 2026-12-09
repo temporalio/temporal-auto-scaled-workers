@@ -170,6 +170,10 @@ type (
 		IsSyncMatch                 bool `json:"is_sync_match"`
 		SyncMatchSignalsSinceLast   int  `json:"sync_match_signals_batched,omitempty"`
 		NoSyncMatchSignalsSinceLast int  `json:"no_sync_match_signals_batched,omitempty"`
+
+		// LoadedSingleSessionQueues is matching's estimate of loaded single-session sticky partitions in the
+		// namespace, as observed on the task add that sent this signal. Not used by the workflow yet.
+		LoadedSingleSessionQueues int64 `json:"loaded_single_session_queues,omitempty"`
 	}
 
 	WorkerControllerInstanceMemo struct {
