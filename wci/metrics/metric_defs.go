@@ -64,6 +64,14 @@ var (
 	ScalingActionProcessingLatency = metrics.NewTimerDef(
 		"worker_controller_instance_scaling_action_processing_latency",
 		metrics.WithDescription("Latency of WCI's own processing — from trigger (task-add signal receipt / stats poll start) to scaling-action completion."))
+
+	// Emitted by the WCI client when a new-instance is created.
+	NamespaceInstanceCount = metrics.NewGaugeDef(
+		"worker_controller_instance_namespace_count",
+		metrics.WithDescription("The number of running worker controller instances in the namespace."))
+	NamespaceInstanceLimit = metrics.NewGaugeDef(
+		"worker_controller_instance_namespace_limit",
+		metrics.WithDescription("The workercontroller.maxInstances value for the namespace."))
 )
 
 // Tag key constants matching go.temporal.io/server/common/metrics/tags.go.
