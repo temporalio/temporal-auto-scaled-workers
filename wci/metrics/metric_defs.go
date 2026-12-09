@@ -107,6 +107,7 @@ type ActivityType string
 
 const (
 	ErrorTypeDescribeWorkerDeploymentVersionFailed ErrorType = "describe_worker_deployment_version_failed"
+	ErrorTypeDescribeTaskQueueFailed               ErrorType = "describe_task_queue_failed"
 	ErrorTypeLockFailure                           ErrorType = "lock_failure"
 	ErrorTypeBuildUpdatedSpecFailure               ErrorType = "build_updated_spec_failure"
 	ErrorTypeInvalidSpec                           ErrorType = "invalid_spec"
@@ -166,6 +167,12 @@ const (
 	SkippedReasonSessionParentUnavailable  SkippedReason = "session_parent_unavailable"
 	SkippedReasonSessionNotSupportedBySpec SkippedReason = "session_not_supported_by_spec"
 	SkippedReasonSessionSyncOnly           SkippedReason = "session_sync_only"
+	// SkippedReasonSessionQueueNotBound: the session sticky queue has no single-session
+	// worker bound to it, so the server reports no stats for it.
+	SkippedReasonSessionQueueNotBound SkippedReason = "session_queue_not_bound"
+	// SkippedReasonSessionNormalQueueMissing: the session args carry no normal task queue
+	// name (WCI started by an older hook), so the sticky queue can't be described.
+	SkippedReasonSessionNormalQueueMissing SkippedReason = "session_normal_queue_missing"
 	// SkippedReasonNone is the sentinel used when a metric's fixed tag schema requires the
 	// skip_reason tag on a non-skip path.
 	SkippedReasonNone SkippedReason = "none"
