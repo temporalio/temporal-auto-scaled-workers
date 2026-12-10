@@ -8,12 +8,15 @@ import (
 
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/visibility/manager"
 )
 
 const testNamespaceName = "test-namespace"
@@ -101,4 +104,70 @@ func TestValidateWorkerControllerInstanceSpec_DisabledNamespace(t *testing.T) {
 	var failedPrecondition *serviceerror.FailedPrecondition
 	require.ErrorAs(t, err, &failedPrecondition)
 	require.Contains(t, err.Error(), "worker controller is disabled")
+}
+
+// Test that the limit check records the namespace's WCI count and limit
+func TestCheckInstanceCount_RecordsCountAndLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	historyClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
+	visibilityManager := manager.NewMockVisibilityManager(ctrl)
+	capture := metricstest.NewCaptureHandler()
+	c := capture.StartCapture()
+	defer capture.StopCapture(c)
+
+	d := newTestClient(t, true)
+	d.historyClient = historyClient
+	d.visibilityManager = visibilityManager
+	d.metricsHandler = capture
+	d.maxWorkerControllerInstances = func(string) int { return 100 }
+
+	// No instance exists yet for this version, and the namespace already has 85
+	historyClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found"))
+	visibilityManager.EXPECT().CountWorkflowExecutions(gomock.Any(), gomock.Any()).Return(
+		&manager.CountWorkflowExecutionsResponse{Count: 85}, nil)
+
+	require.NoError(t, d.checkInstanceCount(t.Context(), newTestNamespace(), newTestVersion()))
+
+	snapshot := c.Snapshot()
+	countRecs := snapshot[wcimetrics.NamespaceInstanceCount.Name()]
+	limitRecs := snapshot[wcimetrics.NamespaceInstanceLimit.Name()]
+	require.Len(t, countRecs, 1)
+	require.Len(t, limitRecs, 1)
+	require.InDelta(t, float64(85), countRecs[0].Value, 1e-9)
+	require.InDelta(t, float64(100), limitRecs[0].Value, 1e-9)
+	require.Equal(t, testNamespaceName, countRecs[0].Tags["namespace"])
+	require.Equal(t, testNamespaceName, limitRecs[0].Tags["namespace"])
+}
+
+// Test that the limit check still records the count and limit when it rejects a new instance
+func TestCheckInstanceCount_AtLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	historyClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
+	visibilityManager := manager.NewMockVisibilityManager(ctrl)
+	capture := metricstest.NewCaptureHandler()
+	c := capture.StartCapture()
+	defer capture.StopCapture(c)
+
+	d := newTestClient(t, true)
+	d.historyClient = historyClient
+	d.visibilityManager = visibilityManager
+	d.metricsHandler = capture
+	d.maxWorkerControllerInstances = func(string) int { return 100 }
+
+	historyClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found"))
+	visibilityManager.EXPECT().CountWorkflowExecutions(gomock.Any(), gomock.Any()).Return(
+		&manager.CountWorkflowExecutionsResponse{Count: 100}, nil)
+
+	err := d.checkInstanceCount(t.Context(), newTestNamespace(), newTestVersion())
+	var resourceExhausted *serviceerror.ResourceExhausted
+	require.ErrorAs(t, err, &resourceExhausted)
+	require.Contains(t, err.Error(), "reached maximum worker controller instances")
+
+	snapshot := c.Snapshot()
+	countRecs := snapshot[wcimetrics.NamespaceInstanceCount.Name()]
+	limitRecs := snapshot[wcimetrics.NamespaceInstanceLimit.Name()]
+	require.Len(t, countRecs, 1)
+	require.Len(t, limitRecs, 1)
+	require.InDelta(t, float64(100), countRecs[0].Value, 1e-9)
+	require.InDelta(t, float64(100), limitRecs[0].Value, 1e-9)
 }

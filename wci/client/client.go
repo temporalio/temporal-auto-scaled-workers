@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common"
@@ -636,6 +637,12 @@ func (d *clientImpl) checkInstanceCount(ctx context.Context, namespaceEntry *nam
 			return err
 		}
 		limit := d.maxWorkerControllerInstances(namespaceEntry.Name().String())
+
+		// Recorded before the limit check so rejected creations still report how full the namespace is.
+		nsTag := metrics.NamespaceTag(namespaceEntry.Name().String())
+		wcimetrics.NamespaceInstanceCount.With(d.metricsHandler).Record(float64(count), nsTag)
+		wcimetrics.NamespaceInstanceLimit.With(d.metricsHandler).Record(float64(limit), nsTag)
+
 		if count >= int64(limit) {
 			return &serviceerror.ResourceExhausted{
 				Message: fmt.Sprintf("reached maximum worker controller instances in namespace (%d)", limit),
