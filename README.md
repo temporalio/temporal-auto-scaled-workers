@@ -114,7 +114,6 @@ Each group covers a set of `task_types`, or none to act as a catch-all, and opti
 A group with `region_ids` is only used by a worker controller whose regionId is one of them, which in a replicated namespace is where the namespace is active; groups without them apply in any region.
 In the example above, workflow tasks use the `us-west-2` Lambda while the namespace is active in `aws-us-west-2`, and the `us-east-1` Lambda anywhere else.
 The worker controller gets its region from a `*client.StaticConfig` that the server it runs in provides through fx; without one, specs that set `region_ids` are rejected.
-The same config also carries the tag names to use from cluster info to retrieve what a cluster's cloud and region are, which are used to validate compute config against all of the namespace's regionIds and also to validate compatibility of a compute provider across the namespace's clouds.
 
 For each task type, the serving group is the first match in this order:
 
