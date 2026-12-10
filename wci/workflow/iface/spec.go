@@ -55,6 +55,7 @@ const (
 	ComputeProviderTypeSubprocess    ComputeProviderType = "subprocess"
 	ComputeProviderTypeK8s           ComputeProviderType = "k8s"
 	ComputeProviderTypeGCPCloudRun   ComputeProviderType = "gcp-cloud-run"
+	ComputeProviderTypeModalFunction ComputeProviderType = "modal-function"
 	ComputeProviderTypeTestInvoke    ComputeProviderType = "test-invoke"
 	ComputeProviderTypeTestWorkerSet ComputeProviderType = "test-worker-set"
 
@@ -69,6 +70,7 @@ var validComputeProviderTypes = map[string]ComputeProviderType{
 	string(ComputeProviderTypeSubprocess):    ComputeProviderTypeSubprocess,
 	string(ComputeProviderTypeK8s):           ComputeProviderTypeK8s,
 	string(ComputeProviderTypeGCPCloudRun):   ComputeProviderTypeGCPCloudRun,
+	string(ComputeProviderTypeModalFunction): ComputeProviderTypeModalFunction,
 	string(ComputeProviderTypeTestInvoke):    ComputeProviderTypeTestInvoke,
 	string(ComputeProviderTypeTestWorkerSet): ComputeProviderTypeTestWorkerSet,
 }
@@ -252,6 +254,15 @@ func (c *WorkerControllerInstanceSpec) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *WorkerControllerInstanceSpec) ServesRegionId(regionId string) bool {
+	for _, v := range c.ScalingGroupSpecs {
+		if len(v.RegionIds) == 0 || slices.Contains(v.RegionIds, regionId) {
+			return true
+		}
+	}
+	return false
 }
 
 // listedRegionIds returns every region ID that some scaling group lists, sorted.

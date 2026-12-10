@@ -75,6 +75,14 @@ var (
 	ScalingActionProcessingLatency = metrics.NewTimerDef(
 		"worker_controller_instance_scaling_action_processing_latency",
 		metrics.WithDescription("Latency of WCI's own processing — from trigger (task-add signal receipt / stats poll start) to scaling-action completion."))
+
+	// Emitted by the WCI client when a new-instance is created.
+	NamespaceInstanceCount = metrics.NewGaugeDef(
+		"worker_controller_instance_namespace_count",
+		metrics.WithDescription("The number of worker controller instances in the namespace."))
+	NamespaceInstanceLimit = metrics.NewGaugeDef(
+		"worker_controller_instance_namespace_limit",
+		metrics.WithDescription("The workercontroller.maxInstances value for the namespace."))
 )
 
 // Tag key constants matching go.temporal.io/server/common/metrics/tags.go.
@@ -94,6 +102,7 @@ const (
 	SkipReasonTagName          = "skip_reason"
 	ActivityErrorTypeTagName   = "activity_error_type"
 	PathTagName                = "path"
+	SessionTagName             = "session"
 )
 
 // ComputeProviderNone is the sentinel compute_provider tag value used when a
@@ -209,3 +218,17 @@ const (
 	PathTaskAdd                          = "task_add"
 	PathPullStats                        = "pull_stats"
 )
+
+// Values of the `session` tag.
+const (
+	SessionTagValueTrue  = "true"
+	SessionTagValueFalse = "false"
+)
+
+// SessionTagValue returns the `session` tag value for a session (true) or version (false) WCI.
+func SessionTagValue(isSession bool) string {
+	if isSession {
+		return SessionTagValueTrue
+	}
+	return SessionTagValueFalse
+}
