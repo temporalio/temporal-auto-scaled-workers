@@ -155,7 +155,7 @@ func PerNamespaceWorkerManagerProvider(
 	staticConfig staticConfigDeps,
 ) *worker.PerNamespaceWorkerManager {
 	components := []workercommon.PerNSWorkerComponent{
-		workercomponent.NewWCIPerNSWorkerComponent(dynamicConfig, sdkClientFactory, staticConfig.StaticConfig, clusterMetadata, namespaceRegistry),
+		workercomponent.NewWCIPerNSWorkerComponent(dynamicConfig, sdkClientFactory, staticConfig.StaticConfig),
 	}
 
 	return worker.NewPerNamespaceWorkerManager(

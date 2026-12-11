@@ -39,9 +39,7 @@ func TestModuleInjectsStaticConfig(t *testing.T) {
 	assert.Equal(t, &client.StaticConfig{RegionID: "aws-us-east-1"}, component.staticConfig)
 }
 
-func TestModuleDepsAreOptional(t *testing.T) {
+func TestModuleStaticConfigIsOptional(t *testing.T) {
 	component := resolveComponent(t)
 	assert.Nil(t, component.staticConfig)
-	assert.Nil(t, component.clusterMetadata)
-	assert.Nil(t, component.nsRegistry)
 }
