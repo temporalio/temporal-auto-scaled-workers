@@ -7,15 +7,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/auto-scaled-workers/wci/client"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
+	sdklog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/testsuite"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
@@ -25,6 +28,7 @@ import (
 const (
 	testRegionEast = "aws-us-east-1"
 	testRegionWest = "aws-us-west-2"
+	testRegionGCP  = "gcp-us-central1"
 )
 
 var (
@@ -40,7 +44,7 @@ func runHandleTaskAddSignal(t *testing.T, regionID string, req HandleTaskAddSign
 		currentDeferredScalingDecisionTestAlgorithm = nil
 	})
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: regionID})
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: regionID}, nil, nil)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(activities.HandleTaskAddSignal)
@@ -55,7 +59,7 @@ func runHandleTaskAddSignal(t *testing.T, regionID string, req HandleTaskAddSign
 func runInvokeWorkersToRegisterTaskQueuesInRegion(t *testing.T, fake *fakeWorkflowServiceClient, spec iface.WorkerControllerInstanceSpec, scalingStatus map[string]iface.ScalingAlgorithmStatus, regionID string) *InvokeWorkersToRegisterTaskQueuesResponse {
 	t.Helper()
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
-	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, &client.StaticConfig{RegionID: regionID})
+	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, &client.StaticConfig{RegionID: regionID}, nil, nil)
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -287,7 +291,7 @@ func TestHandleNoSyncMatchSignalForwardsEffectiveTaskTypesToDeferredDecision(t *
 		currentDeferredScalingDecisionTestAlgorithm = nil
 	})
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast})
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil)
 	event := newTestSignalTaskAddEvent()
 	event.TaskQueueType = enumspb.TASK_QUEUE_TYPE_ACTIVITY
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
@@ -342,7 +346,7 @@ func TestHandleNoSyncMatchSignalProcessesDeferredDecisionForTaskAddResultWithout
 	scalingConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(iface.ScalingAlgorithmConfig{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast})
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil)
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
 		NamespaceName:  "test-namespace",
 		DeploymentName: "test-deployment",
@@ -434,7 +438,7 @@ func runPullStatsInRegion(t *testing.T, spec *iface.WorkerControllerInstanceSpec
 	t.Cleanup(func() {
 		currentRecordMetricsPollAlgorithm = nil
 	})
-	activities := NewActivities(ns, dc, fake, &client.StaticConfig{RegionID: regionID})
+	activities := NewActivities(ns, dc, fake, &client.StaticConfig{RegionID: regionID}, nil, nil)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(activities.PullStats)
@@ -544,7 +548,7 @@ func TestValidateSpecRejectsRegionIdsWithoutRegionID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			group := rateBasedWorkerSetGroup(t, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
 			group.RegionIds = tc.groupRegionIDs
-			activities := NewActivities(ns, NewTestDynamicConfigCollection(), nil, &client.StaticConfig{RegionID: tc.wciRegionID})
+			activities := NewActivities(ns, NewTestDynamicConfigCollection(), nil, &client.StaticConfig{RegionID: tc.wciRegionID}, nil, nil)
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestActivityEnvironment()
 			env.RegisterActivity(activities.ValidateSpec)
@@ -560,4 +564,373 @@ func TestValidateSpecRejectsRegionIdsWithoutRegionID(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+const (
+	clusterRegionIDTag = "region-id"
+	clusterCloudTag    = "cloud"
+
+	cellEast    = "test-us-east-1"
+	cellWest    = "test-us-west-2"
+	cellCentral = "test-gcp-us-central1"
+)
+
+func newTestNamespace(t *testing.T, clusters ...string) *namespace.Namespace {
+	t.Helper()
+	if len(clusters) == 1 {
+		return namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{Id: "ns-id", Name: "test-namespace"}, nil, clusters[0])
+	}
+	return namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: "ns-id", Name: "test-namespace"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{ActiveClusterName: clusters[0], Clusters: clusters},
+		1,
+	)
+}
+
+// testLogger drops what specWarnings logs; these tests assert on the warnings it returns.
+type testNopLogger struct{}
+
+func (testNopLogger) Debug(string, ...any) {}
+func (testNopLogger) Info(string, ...any)  {}
+func (testNopLogger) Warn(string, ...any)  {}
+func (testNopLogger) Error(string, ...any) {}
+
+func testLogger() sdklog.Logger { return testNopLogger{} }
+
+// newTestClusterMetadata tags each cell with its regionId, as the cell config does.
+// An empty value leaves the cell untagged.
+func newTestClusterMetadata(t *testing.T, current string, regionIds map[string]string) cluster.Metadata {
+	t.Helper()
+	return newTestMetadata(t, current, clusterRegionIDTag, regionIds)
+}
+
+// newTestCloudMetadata tags each cell with the cloud it runs in, as the cell config does.
+// An empty value leaves the cell untagged.
+func newTestCloudMetadata(t *testing.T, current string, clouds map[string]string) cluster.Metadata {
+	t.Helper()
+	return newTestMetadata(t, current, clusterCloudTag, clouds)
+}
+
+func newTestMetadata(t *testing.T, current, tag string, values map[string]string) cluster.Metadata {
+	t.Helper()
+	if values == nil {
+		return nil
+	}
+	info := make(map[string]cluster.ClusterInformation, len(values))
+	for name, value := range values {
+		tags := map[string]string{}
+		if value != "" {
+			tags[tag] = value
+		}
+		info[name] = cluster.ClusterInformation{Tags: tags}
+	}
+	m := cluster.NewMockMetadata(gomock.NewController(t))
+	m.EXPECT().GetAllClusterInfo().Return(info).AnyTimes()
+	m.EXPECT().GetCurrentClusterName().Return(current).AnyTimes()
+	return m
+}
+
+func scalingGroup(regionIds ...string) iface.ScalingGroupSpec {
+	return iface.ScalingGroupSpec{
+		TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_NEXUS},
+		RegionIds: regionIds,
+		Compute:   iface.ComputeProviderSpec{ProviderType: iface.ComputeProviderTypeAWSLambda},
+	}
+}
+
+func TestComputeConfigWarnings(t *testing.T) {
+	bothCells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
+
+	tests := []struct {
+		name         string
+		clusters     []string
+		regionID     string
+		cellRegions  map[string]string
+		groups       map[string]iface.ScalingGroupSpec
+		wantContains []string
+		wantNone     bool
+	}{
+		{
+			name:        "single cluster covered produces no warnings",
+			clusters:    []string{cellEast},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
+			wantNone:    true,
+		},
+		{
+			name:        "single cluster scoped to it produces no warnings",
+			clusters:    []string{cellEast},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"east": scalingGroup(testRegionEast)},
+			wantNone:    true,
+		},
+		{
+			name:        "single cluster left uncovered warns twice",
+			clusters:    []string{cellEast},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
+			wantContains: []string{
+				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it",
+				"west: region_ids [" + testRegionWest + "] match no regionId",
+			},
+		},
+		{
+			name:         "catch-all group on a replicated namespace warns",
+			clusters:     []string{cellEast, cellWest},
+			regionID:     testRegionEast,
+			cellRegions:  bothCells,
+			groups:       map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
+			wantContains: []string{"catch-all: no region_ids set"},
+		},
+		{
+			name:        "every replica region served produces no warnings",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups: map[string]iface.ScalingGroupSpec{
+				"east": scalingGroup(testRegionEast),
+				"west": scalingGroup(testRegionWest),
+			},
+			wantNone: true,
+		},
+		{
+			name:        "replica region no group serves warns about a failover",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"east": scalingGroup(testRegionEast)},
+			wantContains: []string{
+				"regionId " + testRegionWest + ": the namespace has a replica there but no scaling group serves it; a failover leaves this version without workers",
+			},
+		},
+		{
+			name:        "the only region no group serves warns that there are no workers at all",
+			clusters:    []string{cellEast},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
+			wantContains: []string{
+				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it, so this version has no workers",
+				"west: region_ids [" + testRegionWest + "] match no regionId the namespace runs in, so this scaling group is never selected",
+			},
+		},
+		{
+			name:        "group scoped outside the namespace is unreachable",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups: map[string]iface.ScalingGroupSpec{
+				"east":  scalingGroup(testRegionEast),
+				"west":  scalingGroup(testRegionWest),
+				"stray": scalingGroup("aws-eu-west-1"),
+			},
+			wantContains: []string{"stray: region_ids [aws-eu-west-1] match no regionId"},
+		},
+		{
+			name:         "a cell with no region tag skips the region checks",
+			clusters:     []string{cellEast, cellWest},
+			regionID:     testRegionEast,
+			cellRegions:  map[string]string{cellEast: testRegionEast, cellWest: ""},
+			groups:       map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
+			wantContains: []string{"catch-all: no region_ids set"},
+		},
+		{
+			// A same-region replica is still one regionId, so it produces one warning.
+			name:        "same-region replica warns once",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: map[string]string{cellEast: testRegionEast, cellWest: testRegionEast},
+			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
+			wantContains: []string{
+				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it",
+				"west: region_ids [" + testRegionWest + "] match no regionId",
+			},
+		},
+		{
+			name:        "no cluster metadata skips the region checks",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: nil,
+			groups: map[string]iface.ScalingGroupSpec{
+				"east": scalingGroup(testRegionEast),
+			},
+			wantNone: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewActivities(
+				newTestNamespace(t, tc.clusters...), nil, nil,
+				&client.StaticConfig{RegionID: tc.regionID, ClusterRegionIDTag: clusterRegionIDTag},
+				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
+				nil,
+			)
+			got := a.specWarnings(testLogger(), &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups})
+
+			if tc.wantNone {
+				require.Empty(t, got)
+				return
+			}
+			require.Len(t, got, len(tc.wantContains))
+			for i, want := range tc.wantContains {
+				require.Contains(t, got[i], want)
+			}
+		})
+	}
+}
+
+// The namespace captured when the worker started does not follow replica changes, so the
+// activity must re-read it; a replica added later has to show up without a worker restart.
+func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
+	atStartup := newTestNamespace(t, cellEast)
+	withReplica := newTestNamespace(t, cellEast, cellWest)
+
+	registry := namespace.NewMockRegistry(gomock.NewController(t))
+	registry.EXPECT().GetNamespaceByID(atStartup.ID()).Return(withReplica, nil).AnyTimes()
+
+	spec := &iface.WorkerControllerInstanceSpec{
+		ScalingGroupSpecs: map[string]iface.ScalingGroupSpec{"east": scalingGroup(testRegionEast)},
+	}
+	cells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
+
+	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
+		newTestClusterMetadata(t, cellEast, cells), nil)
+	require.Empty(t, stale.specWarnings(testLogger(), spec), "the startup namespace has one cell, so nothing is uncovered")
+
+	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
+		newTestClusterMetadata(t, cellEast, cells), registry)
+	got := fresh.specWarnings(testLogger(), spec)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0], "regionId "+testRegionWest+": the namespace has a replica there")
+}
+
+var testEnabledClouds = map[iface.ComputeProviderType][]string{
+	iface.ComputeProviderTypeAWSLambda:     {"aws"},
+	iface.ComputeProviderTypeAWSAgentCore:  {"aws"},
+	iface.ComputeProviderTypeGCPCloudRun:   {"gcp"},
+	iface.ComputeProviderTypeModalFunction: {"aws", "gcp"},
+}
+
+func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
+	awsAndGCPCells := map[string]string{cellEast: "aws", cellCentral: "gcp"}
+	sameCloudCells := map[string]string{cellEast: "aws", cellWest: "aws"}
+
+	tests := []struct {
+		name       string
+		provider   iface.ComputeProviderType
+		clusters   []string
+		cellClouds map[string]string
+		want       bool
+	}{
+		{"single cluster in the provider's cloud", iface.ComputeProviderTypeAWSLambda, []string{cellEast}, awsAndGCPCells, true},
+		{"two clusters in the same cloud", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellWest}, sameCloudCells, true},
+		{"aws provider with a gcp replica", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"gcp provider with an aws replica", iface.ComputeProviderTypeGCPCloudRun, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"agentcore with a gcp replica", iface.ComputeProviderTypeAWSAgentCore, []string{cellEast, cellCentral}, awsAndGCPCells, false},
+		{"provider with no clouds configured", iface.ComputeProviderTypeTestWorkerSet, []string{cellEast, cellCentral}, awsAndGCPCells, true},
+		{"modal spans both clouds", iface.ComputeProviderTypeModalFunction, []string{cellEast, cellCentral}, awsAndGCPCells, true},
+		{"an untagged cell skips the check", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, map[string]string{cellEast: "aws", cellCentral: ""}, true},
+		{"no cluster metadata skips the check", iface.ComputeProviderTypeAWSLambda, []string{cellEast, cellCentral}, nil, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewActivities(
+				newTestNamespace(t, tc.clusters...), nil, nil,
+				&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
+				newTestCloudMetadata(t, tc.clusters[0], tc.cellClouds),
+				nil,
+			)
+			assert.Equal(t, tc.want, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), tc.provider))
+		})
+	}
+}
+
+func TestIsProviderEnabledAcrossNamespaceClustersRejectsAnUnreadableNamespace(t *testing.T) {
+	a := NewActivities(nil, nil, nil,
+		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
+		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws"}), nil)
+	assert.False(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
+}
+
+func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutConfiguredClouds(t *testing.T) {
+	a := NewActivities(
+		newTestNamespace(t, cellEast, cellCentral), nil, nil,
+		&client.StaticConfig{RegionID: testRegionEast, ClusterCloudTag: clusterCloudTag},
+		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
+		nil,
+	)
+	assert.True(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
+}
+
+func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutAClusterCloudTagName(t *testing.T) {
+	a := NewActivities(
+		newTestNamespace(t, cellEast, cellCentral), nil, nil,
+		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
+		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
+		nil,
+	)
+	assert.True(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
+}
+
+func TestValidateSpecRejectsProviderNotEnabledAcrossClusters(t *testing.T) {
+	runValidate := func(t *testing.T, cellClouds map[string]string, group iface.ScalingGroupSpec) error {
+		t.Helper()
+		activities := NewActivities(
+			newTestNamespace(t, cellEast, cellCentral),
+			dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+				client.WorkerControllerEnabledComputeProviders.Key(): []string{
+					string(iface.ComputeProviderTypeAWSLambda),
+					string(iface.ComputeProviderTypeTestWorkerSet),
+				},
+			}, log.NewNoopLogger()), nil,
+			&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
+			newTestCloudMetadata(t, cellEast, cellClouds),
+			nil,
+		)
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivity(activities.ValidateSpec)
+		_, err := env.ExecuteActivity(activities.ValidateSpec, &ValidateSpecRequest{
+			Spec: &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]iface.ScalingGroupSpec{"group": group}},
+		})
+		return err
+	}
+	tagged := map[string]string{cellEast: "aws", cellCentral: "gcp"}
+	wantErr := "group: compute provider 'aws-lambda' is not enabled across all of the namespace's clusters"
+
+	t.Run("rejects a provider the gcp replica cannot run", func(t *testing.T) {
+		err := runValidate(t, tagged, scalingGroup())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), wantErr)
+	})
+
+	// Every cluster has to be able to run it, so scoping the group to its own cloud does not help.
+	t.Run("rejects it even when scoped to its own cloud", func(t *testing.T) {
+		err := runValidate(t, tagged, scalingGroup(testRegionEast))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), wantErr)
+	})
+
+	t.Run("accepts a provider with no clouds configured", func(t *testing.T) {
+		group := scalingGroup(testRegionEast)
+		group.Compute.ProviderType = iface.ComputeProviderTypeTestWorkerSet
+
+		err := runValidate(t, tagged, group)
+		assert.NoError(t, err)
+	})
+
+	// An untagged cell leaves the replica clouds unknown, so validation falls through to the
+	// provider's own config check, which only speaks for this cell.
+	t.Run("an untagged cell skips the check", func(t *testing.T) {
+		err := runValidate(t, map[string]string{cellEast: "aws", cellCentral: ""}, scalingGroup())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "not enabled across")
+	})
 }

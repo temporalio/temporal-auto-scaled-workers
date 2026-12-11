@@ -3,6 +3,7 @@ package client
 import (
 	"time"
 
+	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -18,7 +19,15 @@ type (
 	}
 
 	StaticConfig struct {
-		RegionID string
+		RegionID                        string
+		EnabledCloudsPerComputeProvider map[iface.ComputeProviderType][]string
+		// ClusterRegionIDTag is the cluster metadata tag naming a cluster's regionID. Leaving it
+		// unset disables the regionId coverage warnings.
+		ClusterRegionIDTag string
+		// ClusterCloudTag is the cluster metadata tag naming the cloud a cluster runs in. Leaving
+		// it unset disables the check that validates whether a compute provider is enabled across
+		// all clouds of the namespace's clusters.
+		ClusterCloudTag string
 	}
 )
 
