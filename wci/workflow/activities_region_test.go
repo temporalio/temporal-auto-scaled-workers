@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	sdklog "go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -589,7 +590,7 @@ func newTestNamespace(t *testing.T, clusters ...string) *namespace.Namespace {
 	)
 }
 
-// testLogger drops what specWarnings logs; these tests assert on the warnings it returns.
+// testLogger drops what specFindings logs; these tests assert on the findings it returns.
 type testNopLogger struct{}
 
 func (testNopLogger) Debug(string, ...any) {}
@@ -640,20 +641,36 @@ func scalingGroup(regionIds ...string) iface.ScalingGroupSpec {
 	}
 }
 
-func TestComputeConfigWarnings(t *testing.T) {
+func TestComputeConfigFindings(t *testing.T) {
 	bothCells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
 
+	type wantFinding struct {
+		message string
+		typ     iface.ConfigFindingType
+		group   string
+		region  string
+	}
+	uncovered := func(regionId, message string) wantFinding {
+		return wantFinding{message: "regionId " + regionId + ": " + message, typ: iface.ConfigFindingTypeUncoveredRegion, region: regionId}
+	}
+	unmatched := func(group, message string) wantFinding {
+		return wantFinding{message: group + ": " + message, typ: iface.ConfigFindingTypeUnmatchedScalingGroup, group: group}
+	}
+	unscoped := func(group string) wantFinding {
+		return wantFinding{message: group + ": no region_ids set", typ: iface.ConfigFindingTypeUnscopedScalingGroup, group: group}
+	}
+
 	tests := []struct {
-		name         string
-		clusters     []string
-		regionID     string
-		cellRegions  map[string]string
-		groups       map[string]iface.ScalingGroupSpec
-		wantContains []string
-		wantNone     bool
+		name        string
+		clusters    []string
+		regionID    string
+		cellRegions map[string]string
+		groups      map[string]iface.ScalingGroupSpec
+		want        []wantFinding
+		wantNone    bool
 	}{
 		{
-			name:        "single cluster covered produces no warnings",
+			name:        "single cluster covered produces no findings",
 			clusters:    []string{cellEast},
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
@@ -661,7 +678,7 @@ func TestComputeConfigWarnings(t *testing.T) {
 			wantNone:    true,
 		},
 		{
-			name:        "single cluster scoped to it produces no warnings",
+			name:        "single cluster scoped to it produces no findings",
 			clusters:    []string{cellEast},
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
@@ -674,21 +691,21 @@ func TestComputeConfigWarnings(t *testing.T) {
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
 			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
-			wantContains: []string{
-				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it",
-				"west: region_ids [" + testRegionWest + "] match no regionId",
+			want: []wantFinding{
+				uncovered(testRegionEast, "the namespace has a replica there but no scaling group serves it"),
+				unmatched("west", "region_ids ["+testRegionWest+"] match no regionId"),
 			},
 		},
 		{
-			name:         "catch-all group on a replicated namespace warns",
-			clusters:     []string{cellEast, cellWest},
-			regionID:     testRegionEast,
-			cellRegions:  bothCells,
-			groups:       map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
-			wantContains: []string{"catch-all: no region_ids set"},
+			name:        "catch-all group on a replicated namespace warns",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: bothCells,
+			groups:      map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
+			want:        []wantFinding{unscoped("catch-all")},
 		},
 		{
-			name:        "every replica region served produces no warnings",
+			name:        "every replica region served produces no findings",
 			clusters:    []string{cellEast, cellWest},
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
@@ -704,8 +721,8 @@ func TestComputeConfigWarnings(t *testing.T) {
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
 			groups:      map[string]iface.ScalingGroupSpec{"east": scalingGroup(testRegionEast)},
-			wantContains: []string{
-				"regionId " + testRegionWest + ": the namespace has a replica there but no scaling group serves it; a failover leaves this version without workers",
+			want: []wantFinding{
+				uncovered(testRegionWest, "the namespace has a replica there but no scaling group serves it; a failover leaves this version without workers"),
 			},
 		},
 		{
@@ -714,9 +731,9 @@ func TestComputeConfigWarnings(t *testing.T) {
 			regionID:    testRegionEast,
 			cellRegions: bothCells,
 			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
-			wantContains: []string{
-				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it, so this version has no workers",
-				"west: region_ids [" + testRegionWest + "] match no regionId the namespace runs in, so this scaling group is never selected",
+			want: []wantFinding{
+				uncovered(testRegionEast, "the namespace has a replica there but no scaling group serves it, so this version has no workers"),
+				unmatched("west", "region_ids ["+testRegionWest+"] match no regionId the namespace runs in, so this scaling group is never selected"),
 			},
 		},
 		{
@@ -729,26 +746,26 @@ func TestComputeConfigWarnings(t *testing.T) {
 				"west":  scalingGroup(testRegionWest),
 				"stray": scalingGroup("aws-eu-west-1"),
 			},
-			wantContains: []string{"stray: region_ids [aws-eu-west-1] match no regionId"},
+			want: []wantFinding{unmatched("stray", "region_ids [aws-eu-west-1] match no regionId")},
 		},
 		{
-			name:         "a cell with no region tag skips the region checks",
-			clusters:     []string{cellEast, cellWest},
-			regionID:     testRegionEast,
-			cellRegions:  map[string]string{cellEast: testRegionEast, cellWest: ""},
-			groups:       map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
-			wantContains: []string{"catch-all: no region_ids set"},
+			name:        "a cell with no region tag skips the region checks",
+			clusters:    []string{cellEast, cellWest},
+			regionID:    testRegionEast,
+			cellRegions: map[string]string{cellEast: testRegionEast, cellWest: ""},
+			groups:      map[string]iface.ScalingGroupSpec{"catch-all": scalingGroup()},
+			want:        []wantFinding{unscoped("catch-all")},
 		},
 		{
-			// A same-region replica is still one regionId, so it produces one warning.
+			// A same-region replica is still one regionId, so it produces one finding.
 			name:        "same-region replica warns once",
 			clusters:    []string{cellEast, cellWest},
 			regionID:    testRegionEast,
 			cellRegions: map[string]string{cellEast: testRegionEast, cellWest: testRegionEast},
 			groups:      map[string]iface.ScalingGroupSpec{"west": scalingGroup(testRegionWest)},
-			wantContains: []string{
-				"regionId " + testRegionEast + ": the namespace has a replica there but no scaling group serves it",
-				"west: region_ids [" + testRegionWest + "] match no regionId",
+			want: []wantFinding{
+				uncovered(testRegionEast, "the namespace has a replica there but no scaling group serves it"),
+				unmatched("west", "region_ids ["+testRegionWest+"] match no regionId"),
 			},
 		},
 		{
@@ -771,15 +788,19 @@ func TestComputeConfigWarnings(t *testing.T) {
 				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
 				nil,
 			)
-			got := a.specWarnings(testLogger(), &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups})
+			got := a.specFindings(testLogger(), &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups})
 
 			if tc.wantNone {
 				require.Empty(t, got)
 				return
 			}
-			require.Len(t, got, len(tc.wantContains))
-			for i, want := range tc.wantContains {
-				require.Contains(t, got[i], want)
+			require.Len(t, got, len(tc.want))
+			for i, want := range tc.want {
+				require.Contains(t, got[i].Message, want.message)
+				assert.Equal(t, iface.ConfigFindingSeverityWarning, got[i].Severity)
+				assert.Equal(t, want.typ, got[i].Type)
+				assert.Equal(t, want.group, got[i].ScalingGroup)
+				assert.Equal(t, want.region, got[i].RegionId)
 			}
 		})
 	}
@@ -787,7 +808,7 @@ func TestComputeConfigWarnings(t *testing.T) {
 
 // The namespace captured when the worker started does not follow replica changes, so the
 // activity must re-read it; a replica added later has to show up without a worker restart.
-func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
+func TestComputeConfigFindingsRereadsNamespace(t *testing.T) {
 	atStartup := newTestNamespace(t, cellEast)
 	withReplica := newTestNamespace(t, cellEast, cellWest)
 
@@ -801,13 +822,13 @@ func TestComputeConfigWarningsRereadsNamespace(t *testing.T) {
 
 	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
 		newTestClusterMetadata(t, cellEast, cells), nil)
-	require.Empty(t, stale.specWarnings(testLogger(), spec), "the startup namespace has one cell, so nothing is uncovered")
+	require.Empty(t, stale.specFindings(testLogger(), spec), "the startup namespace has one cell, so nothing is uncovered")
 
 	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
 		newTestClusterMetadata(t, cellEast, cells), registry)
-	got := fresh.specWarnings(testLogger(), spec)
+	got := fresh.specFindings(testLogger(), spec)
 	require.Len(t, got, 1)
-	require.Contains(t, got[0], "regionId "+testRegionWest+": the namespace has a replica there")
+	require.Contains(t, got[0].Message, "regionId "+testRegionWest+": the namespace has a replica there")
 }
 
 var testEnabledClouds = map[iface.ComputeProviderType][]string{
@@ -909,6 +930,15 @@ func TestValidateSpecRejectsProviderNotEnabledAcrossClusters(t *testing.T) {
 		err := runValidate(t, tagged, scalingGroup())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), wantErr)
+
+		var appErr *temporal.ApplicationError
+		require.ErrorAs(t, err, &appErr)
+		got := findingsFromError(appErr)
+		require.Len(t, got, 1)
+		assert.Equal(t, iface.ConfigFindingSeverityError, got[0].Severity)
+		assert.Equal(t, iface.ConfigFindingTypeProviderNotSupported, got[0].Type)
+		assert.Equal(t, "group", got[0].ScalingGroup)
+		assert.Contains(t, got[0].Message, wantErr)
 	})
 
 	// Every cluster has to be able to run it, so scoping the group to its own cloud does not help.

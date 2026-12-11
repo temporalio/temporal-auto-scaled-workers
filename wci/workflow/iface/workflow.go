@@ -47,6 +47,17 @@ const (
 	// ValidationResult values
 	ValidationResultSuccess ValidationResult = "success"
 	ValidationResultFailed  ValidationResult = "failed"
+
+	// ConfigFindingSeverity values
+	ConfigFindingSeverityWarning ConfigFindingSeverity = "warning"
+	ConfigFindingSeverityError   ConfigFindingSeverity = "error"
+
+	// ConfigFindingType values
+	ConfigFindingTypeUncoveredRegion       ConfigFindingType = "uncovered_region"
+	ConfigFindingTypeUnmatchedScalingGroup ConfigFindingType = "unmatched_scaling_group"
+	ConfigFindingTypeUnscopedScalingGroup  ConfigFindingType = "unscoped_scaling_group"
+	ConfigFindingTypeProviderNotSupported  ConfigFindingType = "provider_not_supported"
+	ConfigFindingTypeProviderUnreachable   ConfigFindingType = "provider_unreachable"
 )
 
 var WorkerControllerInstanceVisibilityBaseListQuery = fmt.Sprintf(
@@ -154,6 +165,21 @@ type (
 
 	ValidationResult string
 
+	ConfigFindingSeverity string
+
+	ConfigFindingType string
+
+	ConfigFinding struct {
+		Severity ConfigFindingSeverity `json:"severity"`
+		Type     ConfigFindingType     `json:"type"`
+		// Message is a human-readable description of the finding.
+		Message string `json:"message"`
+		// ScalingGroup and RegionId are empty when the finding is not about a particular one.
+		ScalingGroup   string    `json:"scaling_group,omitempty"`
+		RegionId       string    `json:"region_id,omitempty"`
+		ValidationTime time.Time `json:"validation_time"`
+	}
+
 	ValidationStatus struct {
 		// LastValidationTime is the time of the last validation attempt.
 		LastValidationTime time.Time `json:"last_validation_time"`
@@ -161,8 +187,8 @@ type (
 		Status ValidationResult `json:"status"`
 		// ErrMessage is a description of any encountered validation errors. It should be empty if validation succeeded.
 		ErrMessage string `json:"err_message,omitempty"`
-		// Warnings are the concerns found by the last validation. Empty if validation failed.
-		Warnings []string `json:"warnings,omitempty"`
+		// Findings are the concerns found by the last validation. Empty if it found none.
+		Findings []ConfigFinding `json:"findings,omitempty"`
 	}
 
 	SignalTaskAddRequest struct {
@@ -181,19 +207,26 @@ type (
 	}
 )
 
-func NewValidationStatusSuccess(t time.Time, warnings []string) *ValidationStatus {
+func NewValidationStatusSuccess(t time.Time, findings []ConfigFinding) *ValidationStatus {
+	for i := range findings {
+		findings[i].ValidationTime = t
+	}
 	return &ValidationStatus{
 		LastValidationTime: t,
 		Status:             ValidationResultSuccess,
-		Warnings:           warnings,
+		Findings:           findings,
 	}
 }
 
-func NewValidationStatusFailed(t time.Time, msg string) *ValidationStatus {
+func NewValidationStatusFailed(t time.Time, msg string, findings ...ConfigFinding) *ValidationStatus {
+	for i := range findings {
+		findings[i].ValidationTime = t
+	}
 	return &ValidationStatus{
 		LastValidationTime: t,
 		Status:             ValidationResultFailed,
 		ErrMessage:         msg,
+		Findings:           findings,
 	}
 }
 

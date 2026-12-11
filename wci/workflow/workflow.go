@@ -437,7 +437,7 @@ func (d *WorkflowRunner) handleValidateSpec(ctx workflow.Context, args *iface.Va
 
 			if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok {
 				if len(args.RemoveScalingGroups) == 0 && len(args.UpsertScalingGroups) == 0 {
-					d.State.ValidationStatus = iface.NewValidationStatusFailed(workflow.Now(ctx), appErr.Message())
+					d.State.ValidationStatus = iface.NewValidationStatusFailed(workflow.Now(ctx), appErr.Message(), findingsFromError(appErr)...)
 					d.signalVersionWorkflow(ctx)
 				}
 				return nil, serviceerror.NewInvalidArgumentf("%s", appErr.Message())
@@ -448,7 +448,7 @@ func (d *WorkflowRunner) handleValidateSpec(ctx workflow.Context, args *iface.Va
 	}
 
 	if len(args.RemoveScalingGroups) == 0 && len(args.UpsertScalingGroups) == 0 {
-		d.State.ValidationStatus = iface.NewValidationStatusSuccess(workflow.Now(ctx), activityResp.Warnings)
+		d.State.ValidationStatus = iface.NewValidationStatusSuccess(workflow.Now(ctx), activityResp.Findings)
 		d.signalVersionWorkflow(ctx)
 	}
 
@@ -562,7 +562,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 
 		d.State.ScalingStatus = regResp.UpdatedScalingStatus
 
-		d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime, activityResp.Warnings)
+		d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime, activityResp.Findings)
 		d.signalVersionWorkflow(ctx)
 		d.State.ConflictToken = args.ConflictToken
 		d.State.Spec = updatedSpec
@@ -681,7 +681,7 @@ func (d *WorkflowRunner) periodicValidateSpec(ctx workflow.Context) {
 		d.operationMetric(wcimetrics.OperationTypeValidateSpec).recordActivityError(err)
 
 		if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok {
-			d.State.ValidationStatus = iface.NewValidationStatusFailed(now, appErr.Message())
+			d.State.ValidationStatus = iface.NewValidationStatusFailed(now, appErr.Message(), findingsFromError(appErr)...)
 			d.signalVersionWorkflow(ctx)
 			d.logger.Warn("Periodic spec validation failed with spec error", "error", err)
 		} else {
@@ -692,7 +692,7 @@ func (d *WorkflowRunner) periodicValidateSpec(ctx workflow.Context) {
 	} else {
 		d.operationMetric(wcimetrics.OperationTypeValidateSpec).recordSuccess()
 
-		d.State.ValidationStatus = iface.NewValidationStatusSuccess(now, activityResp.Warnings)
+		d.State.ValidationStatus = iface.NewValidationStatusSuccess(now, activityResp.Findings)
 		d.signalVersionWorkflow(ctx)
 	}
 
@@ -1092,4 +1092,14 @@ func (d *WorkflowRunner) signalVersionWorkflow(ctx workflow.Context) {
 			d.logger.Warn("failed to signal version workflow with validation status", "error", err, "version_wf_id", versionWfID)
 		}
 	}
+}
+
+// findingsFromError reads the finding off the rejection, since a failed activity's response is
+// discarded and the error is the only thing that reaches the workflow.
+func findingsFromError(appErr *temporal.ApplicationError) []iface.ConfigFinding {
+	var finding iface.ConfigFinding
+	if appErr == nil || appErr.Details(&finding) != nil {
+		return nil
+	}
+	return []iface.ConfigFinding{finding}
 }

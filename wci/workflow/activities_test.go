@@ -1111,15 +1111,16 @@ func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		bad     iface.ScalingGroupSpec
-		skip    []string
-		wantErr string
+		name     string
+		bad      iface.ScalingGroupSpec
+		skip     []string
+		wantErr  string
+		wantType iface.ConfigFindingType
 	}{
-		{"nothing skipped validates every group", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), nil, "bad: illegal_field found in config"},
-		{"unchanged group is skipped", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"bad"}, ""},
-		{"changed group is validated", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"good"}, "bad: illegal_field found in config"},
-		{"provider not enabled fails even when skipped", group(iface.ComputeProviderTypeTestInvoke, okConfig), []string{"bad"}, "bad: Could not instantiate compute provider"},
+		{"nothing skipped validates every group", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), nil, "bad: illegal_field found in config", iface.ConfigFindingTypeProviderUnreachable},
+		{"unchanged group is skipped", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"bad"}, "", ""},
+		{"changed group is validated", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"good"}, "bad: illegal_field found in config", iface.ConfigFindingTypeProviderUnreachable},
+		{"provider not enabled fails even when skipped", group(iface.ComputeProviderTypeTestInvoke, okConfig), []string{"bad"}, "bad: Could not instantiate compute provider", iface.ConfigFindingTypeProviderNotSupported},
 	}
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
 	for _, tc := range tests {
@@ -1142,6 +1143,15 @@ func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
+
+			var appErr *temporal.ApplicationError
+			require.ErrorAs(t, err, &appErr)
+			got := findingsFromError(appErr)
+			require.Len(t, got, 1)
+			assert.Equal(t, iface.ConfigFindingSeverityError, got[0].Severity)
+			assert.Equal(t, tc.wantType, got[0].Type)
+			assert.Equal(t, "bad", got[0].ScalingGroup)
+			assert.Equal(t, appErr.Message(), got[0].Message)
 		})
 	}
 }
