@@ -22,7 +22,7 @@ type (
 		RegionID                        string
 		EnabledCloudsPerComputeProvider map[iface.ComputeProviderType][]string
 		// ClusterRegionIDTag is the cluster metadata tag naming a cluster's regionID. Leaving it
-		// unset disables the regionId coverage warnings.
+		// unset disables the regionId coverage findings.
 		ClusterRegionIDTag string
 		// ClusterCloudTag is the cluster metadata tag naming the cloud a cluster runs in. Leaving
 		// it unset disables the check that validates whether a compute provider is enabled across

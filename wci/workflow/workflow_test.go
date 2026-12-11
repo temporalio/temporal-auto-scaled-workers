@@ -1,9 +1,11 @@
 package workflow
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -178,6 +180,8 @@ type enabledTestEnv struct {
 	testWorkflow func(sdkworkflow.Context, *iface.WorkerControllerInstanceWorkflowArgs) error
 	args         *iface.WorkerControllerInstanceWorkflowArgs
 
+	validateSpec func(*ValidateSpecRequest) (*ValidateSpecActivityResponse, error)
+
 	pullStatsCalled          bool
 	validateSpecCalled       bool
 	validateSpecRequests     []*ValidateSpecRequest
@@ -238,10 +242,13 @@ func newEnabledTestEnv(t *testing.T, workflowVersion WorkerControllerInstanceWor
 		Return(&PullStatsActivityResponse{NextPollSeconds: uint32(maxPollInterval.Seconds())}, nil).
 		Run(func(mock.Arguments) { h.pullStatsCalled = true })
 	h.env.OnActivity(activities.ValidateSpec, mock.Anything, mock.Anything).
-		Return(&ValidateSpecActivityResponse{}, nil).
-		Run(func(args mock.Arguments) {
+		Return(func(_ context.Context, req *ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
 			h.validateSpecCalled = true
-			h.validateSpecRequests = append(h.validateSpecRequests, args.Get(1).(*ValidateSpecRequest))
+			h.validateSpecRequests = append(h.validateSpecRequests, req)
+			if h.validateSpec != nil {
+				return h.validateSpec(req)
+			}
+			return &ValidateSpecActivityResponse{}, nil
 		})
 	h.env.OnActivity(activities.InvokeWorkersToRegisterTaskQueues, mock.Anything, mock.Anything).
 		Return(&InvokeWorkersToRegisterTaskQueuesResponse{}, nil)
@@ -550,6 +557,295 @@ func TestVersionWorkflow_TaskAddSignalGatedOnEnabled(t *testing.T) {
 
 			require.True(t, h.env.IsWorkflowCompleted())
 			require.Equal(t, tc.wantSignalCalls, h.handleTaskAddSignalCalls)
+		})
+	}
+}
+
+var previousValidationTime = testValidationTime.Add(-6 * time.Hour)
+
+func unscopedScalingGroupFinding(group string, run time.Time) iface.ConfigFinding {
+	return iface.ConfigFinding{
+		Severity:       iface.ConfigFindingSeverityWarning,
+		Type:           iface.ConfigFindingTypeUnscopedScalingGroup,
+		ScalingGroup:   group,
+		Message:        group + ": no region_ids set",
+		ValidationTime: run,
+	}
+}
+
+func providerUnreachableScalingGroupFinding(group string, run time.Time) iface.ConfigFinding {
+	return iface.ConfigFinding{
+		Severity:       iface.ConfigFindingSeverityError,
+		Type:           iface.ConfigFindingTypeProviderUnreachable,
+		ScalingGroup:   group,
+		Message:        group + ": compute provider is unreachable",
+		ValidationTime: run,
+	}
+}
+
+// storedValidationStatus is what an earlier run left behind: an unreachable group, and the same
+// group unscoped. Both name a group the stored spec already has.
+func storedValidationStatus() *iface.ValidationStatus {
+	return &iface.ValidationStatus{
+		LastValidationTime: previousValidationTime,
+		Status:             iface.ValidationResultFailed,
+		ErrMessage:         "workflow: compute provider is unreachable",
+		Findings: []iface.ConfigFinding{
+			providerUnreachableScalingGroupFinding("workflow", previousValidationTime),
+			unscopedScalingGroupFinding("workflow", previousValidationTime),
+		},
+	}
+}
+
+func rejectsProviderUnreachable(req *ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
+	f := providerUnreachableScalingGroupFinding("test", req.ValidationTime)
+	return nil, temporal.NewApplicationError(f.Message, "InvalidArgument", []iface.ConfigFinding{f})
+}
+
+// runValidationStatus reads back the status the run stored, and the time the run used, which the
+// activity request carries.
+func runValidationStatus(t *testing.T, h *enabledTestEnv) (*iface.ValidationStatus, time.Time) {
+	t.Helper()
+	require.True(t, h.env.IsWorkflowCompleted())
+
+	require.NotEmpty(t, h.validateSpecRequests)
+	run := h.validateSpecRequests[0].ValidationTime
+	require.True(t, run.After(previousValidationTime), "this run is later than the one that stored the previous status")
+
+	val, err := h.env.QueryWorkflow(iface.QueryDumpWorkerControllerInstanceLocalState)
+	require.NoError(t, err)
+	var state iface.WorkerControllerInstanceLocalState
+	require.NoError(t, val.Get(&state))
+	return state.ValidationStatus, run
+}
+
+// The status the workflow stores after an update or a dry run: its result, the message that
+// explains a rejection, and the findings that are stored.
+func TestVersionWorkflow_ValidationStatus(t *testing.T) {
+	changedConfig, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{"changed": true})
+	require.NoError(t, err)
+	addGroup := map[string]iface.ScalingGroupSpecUpdate{"test": {Spec: iface.ScalingGroupSpec{
+		TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		Compute:   iface.ComputeProviderSpec{ProviderType: iface.ComputeProviderTypeTestWorkerSet},
+	}}}
+	changeProvider := map[string]iface.ScalingGroupSpecUpdate{"workflow": {
+		Spec:       iface.ScalingGroupSpec{Compute: iface.ComputeProviderSpec{Config: changedConfig}},
+		UpdateMask: []string{"provider.details"},
+	}}
+
+	warnsAboutTest := func(req *ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
+		return &ValidateSpecActivityResponse{
+			Findings: []iface.ConfigFinding{unscopedScalingGroupFinding("test", req.ValidationTime)},
+		}, nil
+	}
+	rejects := func(*ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
+		return nil, temporal.NewApplicationError("test: spec is invalid", "InvalidArgument")
+	}
+	rejectsWithoutFindings := func(*ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
+		return nil, temporal.NewApplicationError("test: no scaling algorithm", "InvalidArgument")
+	}
+
+	update := func(args *iface.UpdateWorkerControllerInstanceRequest) (string, any) {
+		return iface.UpdateWorkerControllerInstance, args
+	}
+	dryRun := func(args *iface.ValidateSpecRequest) (string, any) {
+		return iface.ValidateWorkerControllerInstanceSpec, args
+	}
+
+	tests := []struct {
+		name string
+		send func() (string, any)
+		// answers is how validation replies; unset, it clears the spec.
+		answers func(*ValidateSpecRequest) (*ValidateSpecActivityResponse, error)
+		// rejected says the caller is told the request failed.
+		rejected bool
+		// notRechecked are the groups this run did not re-check with the compute provider.
+		notRechecked []string
+		// want is the whole status stored afterwards, given the time of this run.
+		want func(run time.Time) *iface.ValidationStatus
+	}{
+		{
+			name: "an update elsewhere keeps the error of the group it never re-checked",
+			send: func() (string, any) {
+				return update(&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: addGroup})
+			},
+			notRechecked: []string{"keep", "workflow"},
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{
+					LastValidationTime: run,
+					Status:             iface.ValidationResultSuccess,
+					Findings:           []iface.ConfigFinding{providerUnreachableScalingGroupFinding("workflow", previousValidationTime)},
+				}
+			},
+		},
+		{
+			name: "what this run finds sits alongside what it kept",
+			send: func() (string, any) {
+				return update(&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: addGroup})
+			},
+			answers:      warnsAboutTest,
+			notRechecked: []string{"keep", "workflow"},
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{
+					LastValidationTime: run,
+					Status:             iface.ValidationResultSuccess,
+					Findings: []iface.ConfigFinding{
+						unscopedScalingGroupFinding("test", run),
+						providerUnreachableScalingGroupFinding("workflow", previousValidationTime),
+					},
+				}
+			},
+		},
+		{
+			name: "an update that re-checks the group clears its error",
+			send: func() (string, any) {
+				return update(&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: changeProvider})
+			},
+			notRechecked: []string{"keep"},
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{LastValidationTime: run, Status: iface.ValidationResultSuccess}
+			},
+		},
+		{
+			name: "an update removing the group drops its error",
+			send: func() (string, any) {
+				return update(&iface.UpdateWorkerControllerInstanceRequest{RemoveScalingGroups: []string{"workflow"}})
+			},
+			notRechecked: []string{"keep"},
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{LastValidationTime: run, Status: iface.ValidationResultSuccess}
+			},
+		},
+		{
+			name: "a rejected update leaves the stored status untouched",
+			send: func() (string, any) {
+				return update(&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: addGroup})
+			},
+			answers:      rejects,
+			rejected:     true,
+			notRechecked: []string{"keep", "workflow"},
+			want:         func(time.Time) *iface.ValidationStatus { return storedValidationStatus() },
+		},
+		{
+			name:         "a dry run of a change stores nothing",
+			send:         func() (string, any) { return dryRun(&iface.ValidateSpecRequest{UpsertScalingGroups: addGroup}) },
+			notRechecked: []string{"keep", "workflow"},
+			want:         func(time.Time) *iface.ValidationStatus { return storedValidationStatus() },
+		},
+		{
+			name: "a re-validation of the stored spec replaces the status",
+			send: func() (string, any) { return dryRun(&iface.ValidateSpecRequest{}) },
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{LastValidationTime: run, Status: iface.ValidationResultSuccess}
+			},
+		},
+		{
+			name:     "a re-validation that stops at one group reports only that group",
+			send:     func() (string, any) { return dryRun(&iface.ValidateSpecRequest{}) },
+			answers:  rejectsProviderUnreachable,
+			rejected: true,
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{
+					LastValidationTime: run,
+					Status:             iface.ValidationResultFailed,
+					ErrMessage:         "test: compute provider is unreachable",
+					Findings:           []iface.ConfigFinding{providerUnreachableScalingGroupFinding("test", run)},
+				}
+			},
+		},
+		{
+			name:     "a rejection carrying no findings empties the stored list",
+			send:     func() (string, any) { return dryRun(&iface.ValidateSpecRequest{}) },
+			answers:  rejectsWithoutFindings,
+			rejected: true,
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{
+					LastValidationTime: run,
+					Status:             iface.ValidationResultFailed,
+					ErrMessage:         "test: no scaling algorithm",
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newEnabledTestEnv(t, CheckWorkerControllerEnabledVersion, true)
+			// A second group, so removing "workflow" still leaves a spec to validate. Its task
+			// type has to differ: one type cannot be served by two groups.
+			existing := h.args.State.Spec.ScalingGroupSpecs["workflow"]
+			keep := existing.Clone()
+			keep.TaskTypes = []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_NEXUS}
+			h.args.State.Spec.ScalingGroupSpecs["keep"] = *keep
+			h.args.State.ValidationStatus = storedValidationStatus()
+			h.validateSpec = tc.answers
+
+			var updateErr, deleteErr error
+			name, args := tc.send()
+			h.sendUpdate(time.Millisecond, name, "update-1", args, &updateErr)
+			h.sendUpdate(2*time.Millisecond, iface.DeleteWorkerControllerInstance, "delete-1", &iface.DeleteWorkerControllerInstanceRequest{}, &deleteErr)
+
+			h.env.ExecuteWorkflow(h.testWorkflow, h.args)
+
+			require.NoError(t, deleteErr)
+			if tc.rejected {
+				require.Error(t, updateErr)
+			} else {
+				require.NoError(t, updateErr)
+			}
+
+			got, run := runValidationStatus(t, h)
+			assert.Equal(t, tc.notRechecked, h.validateSpecRequests[0].ScalingGroupsToSkipProviderValidation)
+			assert.Equal(t, tc.want(run), got)
+		})
+	}
+}
+
+// Periodic validation re-checks the whole spec, so what it reports replaces the stored status
+// outright. It skips no group, and no caller is waiting on the result.
+func TestVersionWorkflow_PeriodicValidationStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		// answers is how validation replies; unset, it clears the spec.
+		answers func(*ValidateSpecRequest) (*ValidateSpecActivityResponse, error)
+		want    func(run time.Time) *iface.ValidationStatus
+	}{
+		{
+			name: "a clean run replaces the status",
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{LastValidationTime: run, Status: iface.ValidationResultSuccess}
+			},
+		},
+		{
+			name:    "a rejection reports only the group it stopped at",
+			answers: rejectsProviderUnreachable,
+			want: func(run time.Time) *iface.ValidationStatus {
+				return &iface.ValidationStatus{
+					LastValidationTime: run,
+					Status:             iface.ValidationResultFailed,
+					ErrMessage:         "test: compute provider is unreachable",
+					Findings:           []iface.ConfigFinding{providerUnreachableScalingGroupFinding("test", run)},
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newEnabledTestEnv(t, CheckWorkerControllerEnabledVersion, true)
+			h.args.State.ValidationStatus = storedValidationStatus()
+			h.validateSpec = tc.answers
+
+			// Nothing is sent but the delete, held past the interval so validation runs first.
+			var deleteErr error
+			h.sendUpdate(periodicValidationInterval+time.Minute, iface.DeleteWorkerControllerInstance, "delete-1", &iface.DeleteWorkerControllerInstanceRequest{}, &deleteErr)
+
+			h.env.ExecuteWorkflow(h.testWorkflow, h.args)
+			require.NoError(t, deleteErr)
+
+			got, run := runValidationStatus(t, h)
+			assert.Empty(t, h.validateSpecRequests[0].ScalingGroupsToSkipProviderValidation)
+			assert.Equal(t, tc.want(run), got)
 		})
 	}
 }

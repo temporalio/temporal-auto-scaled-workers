@@ -1111,15 +1111,16 @@ func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		bad     iface.ScalingGroupSpec
-		skip    []string
-		wantErr string
+		name     string
+		bad      iface.ScalingGroupSpec
+		skip     []string
+		wantErr  string
+		wantType iface.ConfigFindingType
 	}{
-		{"nothing skipped validates every group", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), nil, "bad: illegal_field found in config"},
-		{"unchanged group is skipped", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"bad"}, ""},
-		{"changed group is validated", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"good"}, "bad: illegal_field found in config"},
-		{"provider not enabled fails even when skipped", group(iface.ComputeProviderTypeTestInvoke, okConfig), []string{"bad"}, "bad: Could not instantiate compute provider"},
+		{"nothing skipped validates every group", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), nil, "bad: illegal_field found in config", iface.ConfigFindingTypeProviderUnreachable},
+		{"unchanged group is skipped", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"bad"}, "", ""},
+		{"changed group is validated", group(iface.ComputeProviderTypeTestWorkerSet, failingConfig), []string{"good"}, "bad: illegal_field found in config", iface.ConfigFindingTypeProviderUnreachable},
+		{"provider not enabled fails even when skipped", group(iface.ComputeProviderTypeTestInvoke, okConfig), []string{"bad"}, "bad: Could not instantiate compute provider", iface.ConfigFindingTypeProviderNotSupported},
 	}
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
 	for _, tc := range tests {
@@ -1135,6 +1136,7 @@ func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
 					"bad":  tc.bad,
 				}},
 				ScalingGroupsToSkipProviderValidation: tc.skip,
+				ValidationTime:                        testValidationTime,
 			})
 			if tc.wantErr == "" {
 				assert.NoError(t, err)
@@ -1142,6 +1144,98 @@ func TestValidateSpecSkipsProviderValidationForUnchangedGroups(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
+
+			var appErr *temporal.ApplicationError
+			require.ErrorAs(t, err, &appErr)
+			got := findingsFromError(appErr)
+			require.Len(t, got, 1)
+			assert.Equal(t, iface.ConfigFindingSeverityError, got[0].Severity)
+			assert.Equal(t, tc.wantType, got[0].Type)
+			assert.Equal(t, "bad", got[0].ScalingGroup)
+			assert.Equal(t, appErr.Message(), got[0].Message)
+			assert.Equal(t, testValidationTime, got[0].ValidationTime, "the workflow's time for the run, stamped by the activity")
 		})
 	}
+}
+
+func TestScalingFailureKeepsValidationFindings(t *testing.T) {
+	scalingConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(iface.ScalingAlgorithmConfig{})
+	require.NoError(t, err)
+	computeConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(map[string]any{})
+	require.NoError(t, err)
+
+	// What validation last found. This run re-checks none of it, so all of it has to survive.
+	storedError := iface.ConfigFinding{
+		Severity:       iface.ConfigFindingSeverityError,
+		Type:           iface.ConfigFindingTypeProviderUnreachable,
+		ScalingGroup:   "workflow",
+		Message:        "workflow: compute provider is unreachable",
+		ValidationTime: testValidationTime,
+	}
+	storedWarning := iface.ConfigFinding{
+		Severity:       iface.ConfigFindingSeverityWarning,
+		Type:           iface.ConfigFindingTypeUnscopedScalingGroup,
+		ScalingGroup:   "workflow",
+		Message:        "workflow: no region_ids set",
+		ValidationTime: testValidationTime,
+	}
+
+	activities := NewActivities(nil, nil, nil, nil, nil, nil)
+	args := &iface.WorkerControllerInstanceWorkflowArgs{
+		NamespaceName:  "test-namespace",
+		DeploymentName: "test-deployment",
+		BuildId:        "test-build",
+		State: &iface.WorkerControllerInstanceLocalState{
+			Spec: &iface.WorkerControllerInstanceSpec{
+				ScalingGroupSpecs: map[string]iface.ScalingGroupSpec{
+					"workflow": newTestScalingGroupSpec(enumspb.TASK_QUEUE_TYPE_WORKFLOW, scalingConfigPayload, computeConfigPayload),
+				},
+			},
+			ValidationStatus: &iface.ValidationStatus{
+				LastValidationTime: testValidationTime,
+				Status:             iface.ValidationResultSuccess,
+				Findings:           []iface.ConfigFinding{storedWarning, storedError},
+			},
+		},
+	}
+
+	testWorkflow := func(ctx sdkworkflow.Context, args *iface.WorkerControllerInstanceWorkflowArgs) (*iface.ValidationStatus, error) {
+		runner := &WorkflowRunner{
+			WorkerControllerInstanceWorkflowArgs: args,
+			a:                                    activities,
+			logger:                               sdkworkflow.GetLogger(ctx),
+			metrics:                              sdkworkflow.GetMetricsHandler(ctx),
+		}
+		runner.pullStatsAndUpdate(ctx)
+		return runner.State.ValidationStatus, nil
+	}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(testWorkflow)
+	env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	env.OnActivity(activities.PullStats, mock.Anything, mock.Anything).
+		Return(&PullStatsActivityResponse{
+			Actions:         []scalingalgorithm.ScalingAction{{ScalingGroupKey: "workflow", Action: scalingalgorithm.ActionTypeInvokeWorker}},
+			NextPollSeconds: 30,
+		}, nil)
+	env.OnActivity(activities.InvokeWorker, mock.Anything, mock.Anything).
+		Return(temporal.NewApplicationError("compute provider rejected the request", "InvalidArgument"))
+
+	env.ExecuteWorkflow(testWorkflow, args)
+	require.True(t, env.IsWorkflowCompleted())
+	require.NoError(t, env.GetWorkflowError())
+
+	var got *iface.ValidationStatus
+	require.NoError(t, env.GetWorkflowResult(&got))
+	require.NotNil(t, got)
+
+	// Nothing re-validated, yet the record is dated to this run.
+	require.True(t, got.LastValidationTime.After(testValidationTime))
+	assert.Equal(t, &iface.ValidationStatus{
+		LastValidationTime: got.LastValidationTime,
+		Status:             iface.ValidationResultFailed,
+		ErrMessage:         "compute provider rejected the request",
+		Findings:           []iface.ConfigFinding{storedWarning, storedError},
+	}, got)
 }
