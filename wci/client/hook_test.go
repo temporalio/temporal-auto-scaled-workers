@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -34,6 +36,8 @@ type fakeHookClient struct {
 	signalCalls   int
 	existsCalls   int
 	signaledError error
+
+	signalRequests []*iface.SignalTaskAddRequest
 }
 
 func (f *fakeHookClient) WorkerControllerInstanceExists(
@@ -49,9 +53,10 @@ func (f *fakeHookClient) SignalTaskAddEvent(
 	_ context.Context,
 	_ *namespace.Namespace,
 	_ *deploymentpb.WorkerDeploymentVersion,
-	_ *iface.SignalTaskAddRequest,
+	request *iface.SignalTaskAddRequest,
 ) error {
 	f.signalCalls++
+	f.signalRequests = append(f.signalRequests, request)
 	return f.signaledError
 }
 
@@ -671,4 +676,73 @@ func TestProcessTaskAdd_VersionPathIndependentOfSessionFlag(t *testing.T) {
 			}
 		})
 	}
+}
+
+// LoadedSingleSessionQueues is a gauge: each signal carries the value from the task add that sends it.
+func TestProcessTaskAdd_VersionPathLoadedSingleSessionQueues(t *testing.T) {
+	client := &fakeHookClient{exists: true}
+	hook, _ := newTestHook(t, client)
+	id := GenerateWorkerControllerInstanceWorkflowID(testVersion())
+
+	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion(), LoadedSingleSessionQueues: 3}) // sent
+	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion(), LoadedSingleSessionQueues: 5}) // held
+	hook.lastSignalDetails[id].timestamp = time.Time{}                                                                          // make the batch due
+	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion(), LoadedSingleSessionQueues: 7}) // sent
+
+	require.Len(t, client.signalRequests, 2)
+	require.Equal(t, int64(3), client.signalRequests[0].LoadedSingleSessionQueues)
+	require.Equal(t, 2, client.signalRequests[1].NoSyncMatchSignalsSinceLast)
+	require.Equal(t, int64(7), client.signalRequests[1].LoadedSingleSessionQueues, "batched signal carries the latest value, not a sum")
+}
+
+func TestProcessTaskAdd_VersionPathLoadedSingleSessionQueuesAbsent(t *testing.T) {
+	client := &fakeHookClient{exists: true}
+	hook, _ := newTestHook(t, client)
+
+	hook.ProcessTaskAdd(t.Context(), &hooks.TaskAddHookDetails{DeploymentVersion: testVersion()})
+
+	require.Len(t, client.signalRequests, 1)
+	require.Zero(t, client.signalRequests[0].LoadedSingleSessionQueues)
+}
+
+func TestProcessTaskAdd_StickySessionLoadedSingleSessionQueues(t *testing.T) {
+	client := &fakeSessionHookClient{}
+	hook, _ := newTestStickyHook(t, client)
+	add := func(isSyncMatch bool, loaded int64) {
+		event := sessionTaskAdd("session-1", isSyncMatch)
+		event.LoadedSingleSessionQueues = loaded
+		hook.ProcessTaskAdd(t.Context(), event)
+	}
+
+	add(true, 4)  // sync-only: sent (first batch)
+	add(true, 6)  // sync-only: held
+	add(false, 8) // no-sync: sent right away with the held sync count
+	add(false, 2) // no-sync: sent right away
+	add(false, 0) // absent value
+
+	require.Len(t, client.sessionCalls, 4)
+	require.Equal(t, int64(4), client.sessionCalls[0].request.LoadedSingleSessionQueues)
+	require.Equal(t, 1, client.sessionCalls[1].request.SyncMatchSignalsSinceLast)
+	require.Equal(t, int64(8), client.sessionCalls[1].request.LoadedSingleSessionQueues, "latest value, not the held task's")
+	require.Equal(t, int64(2), client.sessionCalls[2].request.LoadedSingleSessionQueues)
+	require.Zero(t, client.sessionCalls[3].request.LoadedSingleSessionQueues)
+}
+
+// Signals from hooks that predate the field decode as 0, and 0 is omitted on the wire.
+func TestSignalTaskAddRequest_LoadedSingleSessionQueuesJSON(t *testing.T) {
+	var old iface.SignalTaskAddRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"task_queue_name":"tq","task_queue_type":1,"is_sync_match":false,"no_sync_match_signals_batched":1}`), &old))
+	require.Zero(t, old.LoadedSingleSessionQueues)
+	require.Equal(t, 1, old.NoSyncMatchSignalsSinceLast)
+
+	encoded, err := json.Marshal(iface.SignalTaskAddRequest{TaskQueueName: "tq"})
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "loaded_single_session_queues")
+
+	encoded, err = json.Marshal(iface.SignalTaskAddRequest{TaskQueueName: "tq", LoadedSingleSessionQueues: 42})
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"loaded_single_session_queues":42`)
+	var decoded iface.SignalTaskAddRequest
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, int64(42), decoded.LoadedSingleSessionQueues)
 }
