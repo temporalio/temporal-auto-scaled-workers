@@ -91,6 +91,9 @@ type (
 		SessionID string `json:"session_id,omitempty"`
 		// SessionQueue is the session sticky task queue name.
 		SessionQueue string `json:"session_queue,omitempty"`
+		// SessionNormalQueue is the normal task queue name the session sticky queue belongs to.
+		// Describing the sticky queue needs it. Optional: empty when sent by an older hook.
+		SessionNormalQueue string `json:"session_normal_queue,omitempty"`
 	}
 
 	WorkerControllerInstanceLocalState struct {
@@ -170,6 +173,10 @@ type (
 		IsSyncMatch                 bool `json:"is_sync_match"`
 		SyncMatchSignalsSinceLast   int  `json:"sync_match_signals_batched,omitempty"`
 		NoSyncMatchSignalsSinceLast int  `json:"no_sync_match_signals_batched,omitempty"`
+
+		// LoadedSingleSessionQueues is matching's estimate of loaded single-session sticky partitions in the
+		// namespace, as observed on the task add that sent this signal. Not used by the workflow yet.
+		LoadedSingleSessionQueues int64 `json:"loaded_single_session_queues,omitempty"`
 	}
 
 	WorkerControllerInstanceMemo struct {
