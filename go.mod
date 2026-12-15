@@ -19,7 +19,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	go.temporal.io/api v1.64.6-0.20261210223111-92be189c46a6
 	go.temporal.io/sdk v1.49.0
-	go.temporal.io/server v1.29.0-135.0.0.20261214004814-cebebbd74b2f
+	go.temporal.io/server v1.29.0-135.0.0.20261215050514-b93d8766ae9d
 	go.uber.org/fx v1.24.0
 	go.uber.org/mock v0.6.0
 	golang.org/x/oauth2 v0.36.0
