@@ -296,6 +296,14 @@ func (config ScalingAlgorithmConfig) ValidateFloat64Field(key string, minValidVa
 	return validateFloat64InMap(config, key, minValidValue)
 }
 
+func (config ScalingAlgorithmConfig) GetBoolField(key string, defaultValue bool) bool {
+	return getBoolFromMap(config, key, defaultValue)
+}
+
+func (config ScalingAlgorithmConfig) ValidateBoolField(key string) error {
+	return validateBoolInMap(config, key)
+}
+
 func (c *ScalingGroupSpec) Clone() *ScalingGroupSpec {
 	cloned := &ScalingGroupSpec{
 		TaskTypes: slices.Clone(c.TaskTypes),

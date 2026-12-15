@@ -926,3 +926,214 @@ func TestNoSyncDispatchRateWithinEpsilonDetection(t *testing.T) {
 		assert.Equal(t, 90*time.Second, *ra.NextPoll)
 	})
 }
+
+func invokePerTaskConfig(extra iface.ScalingAlgorithmConfig) iface.ScalingAlgorithmConfig {
+	cfg := iface.ScalingAlgorithmConfig{configNoSyncInvokePerTaskKey: true}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	return cfg
+}
+
+func requireAllInvokes(t *testing.T, actions []ScalingAction, n int) {
+	t.Helper()
+	require.Len(t, actions, n)
+	for _, action := range actions {
+		assert.Equal(t, ActionTypeInvokeWorker, action.Action)
+	}
+}
+
+func TestNoSyncInvokePerTaskProcessTaskAdd(t *testing.T) {
+	a := newNoSync()
+	ctx := t.Context()
+
+	for _, n := range []int{1, 3, 50} {
+		t.Run(fmt.Sprintf("no-sync emits one invoke per task (%d)", n), func(t *testing.T) {
+			// A cooloff that would throttle without the flag, and a scale-up just now: neither throttles task-add.
+			cfg := invokePerTaskConfig(iface.ScalingAlgorithmConfig{configNoSyncScaleUpCooloffMsKey: int64(30_000)})
+			state := iface.ScalingAlgorithmStatus{stateLastScaleUpTimestampKey: time.Now().UnixMilli()}
+			event := iface.SignalTaskAddRequest{IsSyncMatch: false, NoSyncMatchSignalsSinceLast: n, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+
+			resp, err := a.ProcessTaskAdd(ctx, cfg, state, event)
+			require.NoError(t, err)
+			requireAllInvokes(t, resp.Actions, n)
+			assert.Zero(t, resp.ThrottledCount)
+			assert.NotNil(t, resp.Status[stateLastScaleUpTimestampKey])
+
+			// Called again right away with the threaded state: still not throttled.
+			resp2, err := a.ProcessTaskAdd(ctx, cfg, resp.Status, event)
+			require.NoError(t, err)
+			requireAllInvokes(t, resp2.Actions, n)
+			assert.Zero(t, resp2.ThrottledCount)
+		})
+	}
+
+	t.Run("string true enables it", func(t *testing.T) {
+		cfg := iface.ScalingAlgorithmConfig{configNoSyncInvokePerTaskKey: "true"}
+		resp, err := a.ProcessTaskAdd(ctx, cfg, nil, iface.SignalTaskAddRequest{NoSyncMatchSignalsSinceLast: 4})
+		require.NoError(t, err)
+		requireAllInvokes(t, resp.Actions, 4)
+	})
+
+	t.Run("no-sync with N=0 invokes once", func(t *testing.T) {
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), nil, iface.SignalTaskAddRequest{IsSyncMatch: false})
+		require.NoError(t, err)
+		requireAllInvokes(t, resp.Actions, 1)
+		assert.NotNil(t, resp.Status[stateLastScaleUpTimestampKey])
+	})
+
+	t.Run("no-sync with negative N invokes once", func(t *testing.T) {
+		event := iface.SignalTaskAddRequest{IsSyncMatch: false, NoSyncMatchSignalsSinceLast: -2}
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), nil, event)
+		require.NoError(t, err)
+		requireAllInvokes(t, resp.Actions, 1)
+	})
+
+	t.Run("sync-only signal emits nothing", func(t *testing.T) {
+		event := iface.SignalTaskAddRequest{IsSyncMatch: true, SyncMatchSignalsSinceLast: 5}
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), iface.ScalingAlgorithmStatus{stateLastScaleUpTimestampKey: int64(7)}, event)
+		require.NoError(t, err)
+		assert.Empty(t, resp.Actions)
+		assert.Zero(t, resp.ThrottledCount)
+		assert.Equal(t, int64(7), resp.Status[stateLastScaleUpTimestampKey])
+	})
+
+	t.Run("sync signal carrying no-sync tasks invokes for them", func(t *testing.T) {
+		event := iface.SignalTaskAddRequest{IsSyncMatch: true, NoSyncMatchSignalsSinceLast: 2, SyncMatchSignalsSinceLast: 4}
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), nil, event)
+		require.NoError(t, err)
+		requireAllInvokes(t, resp.Actions, 2)
+	})
+
+	t.Run("ignores leftover suppression state", func(t *testing.T) {
+		qName := queueTypeName[enumspb.TASK_QUEUE_TYPE_WORKFLOW]
+		state := iface.ScalingAlgorithmStatus{suppressUntilKey(qName): time.Now().Add(time.Hour).UnixMilli()}
+		event := iface.SignalTaskAddRequest{IsSyncMatch: false, NoSyncMatchSignalsSinceLast: 2, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), state, event)
+		require.NoError(t, err)
+		requireAllInvokes(t, resp.Actions, 2)
+		assert.Zero(t, resp.ThrottledCount)
+	})
+
+	t.Run("drops unknown state keys and does not mutate prior state", func(t *testing.T) {
+		prior := iface.ScalingAlgorithmStatus{"bogus": 1}
+		resp, err := a.ProcessTaskAdd(ctx, invokePerTaskConfig(nil), prior, iface.SignalTaskAddRequest{})
+		require.NoError(t, err)
+		assert.NotContains(t, resp.Status, "bogus")
+		assert.Equal(t, iface.ScalingAlgorithmStatus{"bogus": 1}, prior)
+	})
+}
+
+// With invoke_per_task false or unset, ProcessTaskAdd keeps no-sync's one-invoke-per-signal, cooloff behaviour.
+func TestNoSyncInvokePerTaskOffMatchesDefault(t *testing.T) {
+	a := newNoSync()
+	ctx := t.Context()
+	event := iface.SignalTaskAddRequest{IsSyncMatch: false, NoSyncMatchSignalsSinceLast: 5, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+
+	for _, flag := range []any{nil, false, "false"} {
+		cfg := iface.ScalingAlgorithmConfig{configNoSyncScaleUpCooloffMsKey: int64(30_000)}
+		if flag != nil {
+			cfg[configNoSyncInvokePerTaskKey] = flag
+		}
+
+		resp, err := a.ProcessTaskAdd(ctx, cfg, nil, event)
+		require.NoError(t, err, "flag %v", flag)
+		requireAllInvokes(t, resp.Actions, 1)
+		assert.Zero(t, resp.ThrottledCount)
+
+		// Inside the cooloff: throttled, as without the key.
+		resp2, err := a.ProcessTaskAdd(ctx, cfg, resp.Status, event)
+		require.NoError(t, err)
+		assert.Empty(t, resp2.Actions)
+		assert.Equal(t, 5, resp2.ThrottledCount)
+	}
+}
+
+// With invoke_per_task, scale_up_cooloff_ms still gates poll-driven scale-ups, including after task-add invokes.
+func TestNoSyncInvokePerTaskCooloffGatesPollsOnly(t *testing.T) {
+	a := newNoSync()
+	ctx := t.Context()
+	backlog := ScalingMetricsSnapshot{Workflow: &iface.QueueTypeScalingMetrics{LastBacklogCount: 5, LastProcessingRate: 10}}
+	cfg := invokePerTaskConfig(iface.ScalingAlgorithmConfig{configNoSyncScaleUpCooloffMsKey: int64(30_000)})
+
+	taskAdd, err := a.ProcessTaskAdd(ctx, cfg, nil, iface.SignalTaskAddRequest{NoSyncMatchSignalsSinceLast: 1})
+	require.NoError(t, err)
+	requireAllInvokes(t, taskAdd.Actions, 1)
+
+	poll, err := a.ProcessMetricsPoll(ctx, cfg, taskAdd.Status, backlog)
+	require.NoError(t, err)
+	assert.Empty(t, poll.Actions, "poll inside the cooloff must not invoke")
+
+	taskAdd2, err := a.ProcessTaskAdd(ctx, cfg, poll.Status, iface.SignalTaskAddRequest{NoSyncMatchSignalsSinceLast: 2})
+	require.NoError(t, err)
+	requireAllInvokes(t, taskAdd2.Actions, 2)
+
+	expired := iface.ScalingAlgorithmStatus{stateLastScaleUpTimestampKey: time.Now().Add(-time.Minute).UnixMilli()}
+	poll2, err := a.ProcessMetricsPoll(ctx, cfg, expired, backlog)
+	require.NoError(t, err)
+	requireAllInvokes(t, poll2.Actions, 1)
+
+	// Polls behave exactly as without the flag.
+	withoutFlag := iface.ScalingAlgorithmConfig{configNoSyncScaleUpCooloffMsKey: int64(30_000)}
+	for _, state := range []iface.ScalingAlgorithmStatus{taskAdd.Status, expired} {
+		got, err := a.ProcessMetricsPoll(ctx, cfg, state, backlog)
+		require.NoError(t, err)
+		want, err := a.ProcessMetricsPoll(ctx, withoutFlag, state, backlog)
+		require.NoError(t, err)
+		assert.Equal(t, want.Actions, got.Actions)
+		assert.Equal(t, want.NextPoll, got.NextPoll)
+	}
+}
+
+func TestNoSyncInvokePerTaskValidateConfig(t *testing.T) {
+	a := newNoSync()
+	ctx := t.Context()
+
+	for _, cfg := range []iface.ScalingAlgorithmConfig{
+		{configNoSyncInvokePerTaskKey: true},
+		{configNoSyncInvokePerTaskKey: false},
+		{configNoSyncInvokePerTaskKey: "true"},
+		{configNoSyncInvokePerTaskKey: "false"},
+		{configNoSyncInvokePerTaskKey: nil},
+		invokePerTaskConfig(iface.ScalingAlgorithmConfig{
+			configNoSyncScaleUpCooloffMsKey:        int64(0),
+			configNoSyncScaleUpBacklogThresholdKey: int64(3),
+			configNoSyncMaxWorkerLifetimeMsKey:     int64(60_000),
+			configNoSyncMetricsPollIntervalMsKey:   int64(30_000),
+		}),
+		// The suppression keys stay valid without the flag.
+		{
+			configNoSyncInvokePerTaskKey:                       false,
+			configNoSyncScaleUpDispatchRateEpsilonKey:          0.05,
+			configNoSyncScaleUpDispatchRateEpsilonConfirmMsKey: int64(120_000),
+			configNoSyncSuppressScaleUpMsKey:                   int64(180_000),
+			configNoSyncSuppressPollIntervalMsKey:              int64(90_000),
+		},
+	} {
+		assert.NoError(t, a.ValidateConfig(ctx, cfg), "%v", cfg)
+	}
+
+	for _, k := range []string{
+		configNoSyncScaleUpDispatchRateEpsilonKey,
+		configNoSyncScaleUpDispatchRateEpsilonConfirmMsKey,
+		configNoSyncSuppressScaleUpMsKey,
+		configNoSyncSuppressPollIntervalMsKey,
+	} {
+		for _, v := range []any{int64(0), 0.05, int64(120_000)} {
+			require.EqualError(t, a.ValidateConfig(ctx, invokePerTaskConfig(iface.ScalingAlgorithmConfig{k: v})),
+				k+" can't be combined with invoke_per_task: task-add invokes are never suppressed", "%s=%v", k, v)
+		}
+	}
+	require.EqualError(t, a.ValidateConfig(ctx, iface.ScalingAlgorithmConfig{
+		configNoSyncInvokePerTaskKey:                       "true",
+		configNoSyncScaleUpDispatchRateEpsilonKey:          0.05,
+		configNoSyncScaleUpDispatchRateEpsilonConfirmMsKey: int64(120_000),
+		configNoSyncSuppressScaleUpMsKey:                   int64(180_000),
+		configNoSyncSuppressPollIntervalMsKey:              int64(90_000),
+	}), "scale_up_dispatch_rate_epsilon can't be combined with invoke_per_task: task-add invokes are never suppressed")
+
+	for _, v := range []any{1, int64(0), "yes", "1", 1.0, []any{true}} {
+		require.EqualError(t, a.ValidateConfig(ctx, iface.ScalingAlgorithmConfig{configNoSyncInvokePerTaskKey: v}),
+			"invoke_per_task must be a bool", "%v", v)
+	}
+}
