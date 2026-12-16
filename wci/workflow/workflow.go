@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -567,7 +568,14 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		d.State.ScalingStatus = regResp.UpdatedScalingStatus
 
 		retained := d.unreachableFindingsFromState(scalingGroupsWithoutComputeProviderChanges)
-		d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime, append(activityResp.Findings, retained...))
+		findings := append(activityResp.Findings, retained...)
+		// Mark the validation status as failed if retained findings have an error, even though the
+		// current update's validation succeeded.
+		if msg := errorFindingsMessage(retained); msg != "" {
+			d.State.ValidationStatus = iface.NewValidationStatusFailed(validationTime, msg, findings...)
+		} else {
+			d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime, findings)
+		}
 		d.signalVersionWorkflow(ctx)
 		d.State.ConflictToken = args.ConflictToken
 		d.State.Spec = updatedSpec
@@ -1120,6 +1128,17 @@ func (d *WorkflowRunner) unreachableFindingsFromState(scalingGroups []string) []
 		}
 	}
 	return findings
+}
+
+// errorFindingsMessage joins the messages of the error-severity findings, empty if there are none.
+func errorFindingsMessage(findings []iface.ConfigFinding) string {
+	var messages []string
+	for _, f := range findings {
+		if f.Severity == iface.ConfigFindingSeverityError {
+			messages = append(messages, f.Message)
+		}
+	}
+	return strings.Join(messages, "; ")
 }
 
 // findingsFromError reads the findings off the rejection, since a failed activity's response is

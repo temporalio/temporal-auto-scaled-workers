@@ -673,7 +673,8 @@ func TestVersionWorkflow_ValidationStatus(t *testing.T) {
 			want: func(run time.Time) *iface.ValidationStatus {
 				return &iface.ValidationStatus{
 					LastValidationTime: run,
-					Status:             iface.ValidationResultSuccess,
+					Status:             iface.ValidationResultFailed,
+					ErrMessage:         "workflow: compute provider is unreachable",
 					Findings:           []iface.ConfigFinding{providerUnreachableScalingGroupFinding("workflow", previousValidationTime)},
 				}
 			},
@@ -688,7 +689,8 @@ func TestVersionWorkflow_ValidationStatus(t *testing.T) {
 			want: func(run time.Time) *iface.ValidationStatus {
 				return &iface.ValidationStatus{
 					LastValidationTime: run,
-					Status:             iface.ValidationResultSuccess,
+					Status:             iface.ValidationResultFailed,
+					ErrMessage:         "workflow: compute provider is unreachable",
 					Findings: []iface.ConfigFinding{
 						unscopedScalingGroupFinding("test", run),
 						providerUnreachableScalingGroupFinding("workflow", previousValidationTime),
@@ -799,6 +801,37 @@ func TestVersionWorkflow_ValidationStatus(t *testing.T) {
 			assert.Equal(t, tc.want(run), got)
 		})
 	}
+}
+
+// Verify the validation status is marked as failed if retained findings have an error, even though
+// the current update's validation succeeded.
+func TestVersionWorkflow_CarriedErrorFindingFailsStatus(t *testing.T) {
+	h := newEnabledTestEnv(t, CheckWorkerControllerEnabledVersion, true)
+	h.args.State.ValidationStatus = storedValidationStatus()
+
+	addGroup := map[string]iface.ScalingGroupSpecUpdate{"test": {Spec: iface.ScalingGroupSpec{
+		TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		Compute:   iface.ComputeProviderSpec{ProviderType: iface.ComputeProviderTypeTestWorkerSet},
+	}}}
+
+	var updateErr, deleteErr error
+	h.sendUpdate(time.Millisecond, iface.UpdateWorkerControllerInstance, "update-1",
+		&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: addGroup}, &updateErr)
+	h.sendUpdate(2*time.Millisecond, iface.DeleteWorkerControllerInstance, "delete-1",
+		&iface.DeleteWorkerControllerInstanceRequest{}, &deleteErr)
+
+	h.env.ExecuteWorkflow(h.testWorkflow, h.args)
+
+	require.NoError(t, updateErr)
+	require.NoError(t, deleteErr)
+
+	got, run := runValidationStatus(t, h)
+	assert.Equal(t, &iface.ValidationStatus{
+		LastValidationTime: run,
+		Status:             iface.ValidationResultFailed,
+		ErrMessage:         "workflow: compute provider is unreachable",
+		Findings:           []iface.ConfigFinding{providerUnreachableScalingGroupFinding("workflow", previousValidationTime)},
+	}, got)
 }
 
 // Periodic validation re-checks the whole spec, so what it reports replaces the stored status
