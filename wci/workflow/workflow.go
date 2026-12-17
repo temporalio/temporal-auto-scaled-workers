@@ -73,6 +73,9 @@ const (
 	// Skip most mutating operations on the version workflow if
 	// workercontroller.enabled is false in the dynamic config.
 	CheckWorkerControllerEnabledVersion
+
+	// Complete the workflow if the first update fails.
+	DeleteOnFailedFirstUpdateVersion
 )
 
 type (
@@ -469,7 +472,7 @@ func (d *WorkflowRunner) validateUpdateInstance(args *iface.UpdateWorkerControll
 	return nil
 }
 
-func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.UpdateWorkerControllerInstanceRequest) (*iface.UpdateWorkerControllerInstanceResponse, error) {
+func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.UpdateWorkerControllerInstanceRequest) (_ *iface.UpdateWorkerControllerInstanceResponse, retErr error) {
 	if err := d.ensureEnabled(ctx); err != nil {
 		return nil, err
 	}
@@ -483,11 +486,23 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordFailure(wcimetrics.ErrorTypeLockFailure)
 		return nil, serviceerror.NewDeadlineExceeded("Could not acquire workflow lock")
 	}
+	hadSpec := d.State.Spec != nil
 	defer func() {
 		// Even if the update doesn't change the state we mark it as dirty because of created history events.
 		d.stateChanged = true
+		// Without a spec, the next run can't scale and will just keep taking task-add signals.
+		if retErr != nil && !hadSpec && d.hasMinVersion(DeleteOnFailedFirstUpdateVersion) {
+			d.markDeleted()
+		}
 		d.lock.Unlock()
 	}()
+
+	// Don't apply a queued update if the instance was deleted while waiting for the lock.
+	if d.hasMinVersion(DeleteOnFailedFirstUpdateVersion) {
+		if err := d.ensureNotDeleted(); err != nil {
+			return nil, err
+		}
+	}
 
 	updatedSpec, scalingGroupsWithoutComputeProviderChanges, err := iface.BuildUpdatedSpec(d.State.Spec, args)
 	if err != nil {
