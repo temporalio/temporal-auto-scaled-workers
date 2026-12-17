@@ -43,7 +43,7 @@ func TestVersionWorkflow_NoSyncInvokePerTaskInvokesPerBatchedTask(t *testing.T) 
 		},
 	}
 
-	activities := NewActivities(nil, nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil, nil, nil)
 	testWorkflow := func(ctx sdkworkflow.Context, args *iface.WorkerControllerInstanceWorkflowArgs) error {
 		return Workflow(ctx,
 			func() WorkerControllerInstanceWorkflowVersion { return CheckWorkerControllerEnabledVersion },
