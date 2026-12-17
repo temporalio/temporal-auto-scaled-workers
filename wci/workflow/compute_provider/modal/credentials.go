@@ -31,7 +31,7 @@ type (
 	OAuthCredentials struct {
 		// ClientID is Temporal's Modal OAuth client.
 		ClientID string
-		// JWTKey is the private key that signs the client assertion.
+		// JWTKey is the PEM-encoded RSA private key that signs the client assertion.
 		JWTKey string
 		// RefreshToken is the grant's refresh token.
 		RefreshToken string
@@ -46,9 +46,7 @@ type (
 
 var errCredentialsExhausted = errors.New("modal credential reloads exhausted; not reading secret storage again until the cooldown elapses")
 
-// credentialEvictAfter drops credentials nothing has used for a day, so the cache holds only the
-// namespaces still spawning. A day is far longer than the default max age, so credentials still in
-// use are rechecked by version, not dropped and read again in full.
+// credentialEvictAfter drops credentials unused for a day; ones in use are rechecked at the max age instead.
 const credentialEvictAfter = 24 * time.Hour
 
 type credentialEntry struct {
@@ -59,7 +57,8 @@ type credentialEntry struct {
 	// lastUsed is when the entry was last used, as nanoseconds since the cache was created.
 	lastUsed atomic.Int64
 
-	// mu serializes storage reads so a burst of auth failures produces one read, not one each, and
+	// mu is held across storage reads. A caller that waited for it first checks whether the read
+	// before it already replaced the credentials, so a burst of rejections makes one read. It also
 	// guards the fields below.
 	mu sync.Mutex
 	// consecutiveFailures counts reads that failed or returned what Modal had just rejected.
@@ -132,14 +131,9 @@ func (c *credentialCache) maybeSweep() {
 	}
 	cutoff := now - int64(credentialEvictAfter)
 	c.entries.Range(func(key, v any) bool {
-		e := v.(*credentialEntry)
-		if e.lastUsed.Load() > cutoff || !e.mu.TryLock() {
-			return true
+		if v.(*credentialEntry).lastUsed.Load() <= cutoff {
+			c.entries.CompareAndDelete(key, v)
 		}
-		if e.lastUsed.Load() <= cutoff {
-			c.entries.CompareAndDelete(key, e)
-		}
-		e.mu.Unlock()
 		return true
 	})
 }

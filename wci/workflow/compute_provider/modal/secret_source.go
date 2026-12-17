@@ -14,8 +14,8 @@ type (
 		Credentials(ctx context.Context, namespace, workspaceID string) (*Credentials, error)
 	}
 
-	// VersionedSecretSource reports whether stored credentials changed without reading them, so
-	// credentials past their max age can be rechecked cheaply. It is optional.
+	// VersionedSecretSource can report the stored credentials' version without reading them, so
+	// credentials past their max age are rechecked cheaply. It is optional.
 	VersionedSecretSource interface {
 		SecretSource
 		// CredentialsVersion returns the version that Credentials would report now.

@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/auto-scaled-workers/wci/client"
 	computeprovider "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
-	"go.temporal.io/sdk/activity"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -53,21 +52,6 @@ func (p *functionProvider) ValidateConfig(ctx context.Context, rc computeprovide
 		return fmt.Errorf("cannot access the compute resource: %w", customerFacing(ctx, err, params.WorkspaceID))
 	}
 	return nil
-}
-
-// customerFacing hides the details of a failure in WCI's own credential setup, which would otherwise
-// reach the customer with secret storage details, and logs them instead.
-func customerFacing(ctx context.Context, err error, workspaceID string) error {
-	if !errors.Is(err, errWCIOwned) {
-		return err
-	}
-	if activity.IsActivity(ctx) {
-		activity.GetLogger(ctx).Warn("Modal credentials could not be loaded", "WorkspaceID", workspaceID, "Error", err)
-	}
-	if errors.Is(err, ErrCredentialsNotFound) {
-		return fmt.Errorf("no Modal credentials are available for workspace %q", workspaceID)
-	}
-	return errors.New("could not load the Modal credentials for this workspace; try again, or contact your Temporal server's operator if it persists")
 }
 
 func (p *functionProvider) validateUncached(ctx context.Context, rc computeprovider.RequestContext, params Params) error {
