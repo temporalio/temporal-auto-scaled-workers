@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -182,6 +183,9 @@ type enabledTestEnv struct {
 	validateSpecCalled       bool
 	validateSpecRequests     []*ValidateSpecRequest
 	handleTaskAddSignalCalls int
+
+	validateSpecErr       error
+	registerTaskQueuesErr error
 }
 
 // enabledTestRunTimeout bounds the simulated run so a regression that keeps the
@@ -238,13 +242,18 @@ func newEnabledTestEnv(t *testing.T, workflowVersion WorkerControllerInstanceWor
 		Return(&PullStatsActivityResponse{NextPollSeconds: uint32(maxPollInterval.Seconds())}, nil).
 		Run(func(mock.Arguments) { h.pullStatsCalled = true })
 	h.env.OnActivity(activities.ValidateSpec, mock.Anything, mock.Anything).
-		Return(nil).
-		Run(func(args mock.Arguments) {
+		Return(func(_ context.Context, req *ValidateSpecRequest) error {
 			h.validateSpecCalled = true
-			h.validateSpecRequests = append(h.validateSpecRequests, args.Get(1).(*ValidateSpecRequest))
+			h.validateSpecRequests = append(h.validateSpecRequests, req)
+			return h.validateSpecErr
 		})
 	h.env.OnActivity(activities.InvokeWorkersToRegisterTaskQueues, mock.Anything, mock.Anything).
-		Return(&InvokeWorkersToRegisterTaskQueuesResponse{}, nil)
+		Return(func(_ context.Context, _ *InvokeWorkersToRegisterTaskQueuesRequest) (*InvokeWorkersToRegisterTaskQueuesResponse, error) {
+			if h.registerTaskQueuesErr != nil {
+				return nil, h.registerTaskQueuesErr
+			}
+			return &InvokeWorkersToRegisterTaskQueuesResponse{}, nil
+		})
 	h.env.OnActivity(activities.HandleTaskAddSignal, mock.Anything, mock.Anything).
 		Return(&HandleTaskAddSignalActivityResponse{}, nil).
 		Run(func(mock.Arguments) { h.handleTaskAddSignalCalls++ })
@@ -550,6 +559,107 @@ func TestVersionWorkflow_TaskAddSignalGatedOnEnabled(t *testing.T) {
 
 			require.True(t, h.env.IsWorkflowCompleted())
 			require.Equal(t, tc.wantSignalCalls, h.handleTaskAddSignalCalls)
+		})
+	}
+}
+
+// Tests ending a WCI when its first update fails.
+func TestVersionWorkflow_FailedUpdate(t *testing.T) {
+	validGroup := iface.ScalingGroupSpec{
+		TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		Compute:   iface.ComputeProviderSpec{ProviderType: iface.ComputeProviderTypeTestWorkerSet},
+	}
+	invalidGroup := iface.ScalingGroupSpec{Compute: iface.ComputeProviderSpec{ProviderType: "bogus"}}
+
+	tests := []struct {
+		name                  string
+		workflowVersion       WorkerControllerInstanceWorkflowVersion
+		firstUpdate           bool
+		group                 iface.ScalingGroupSpec
+		validateSpecErr       error
+		registerTaskQueuesErr error
+		wantErrContains       string
+		wantCompleted         bool
+	}{
+		{
+			name:            "first update failing ValidateSpec completes the workflow",
+			workflowVersion: DeleteOnFailedFirstUpdateVersion,
+			firstUpdate:     true,
+			group:           validGroup,
+			validateSpecErr: temporal.NewApplicationError("bad external id", "InvalidArgument"),
+			wantErrContains: "bad external id",
+			wantCompleted:   true,
+		},
+		{
+			name:            "first update failing spec validation completes the workflow",
+			workflowVersion: DeleteOnFailedFirstUpdateVersion,
+			firstUpdate:     true,
+			group:           invalidGroup,
+			wantErrContains: "invalid compute provider type",
+			wantCompleted:   true,
+		},
+		{
+			name:                  "first update failing task queue registration completes the workflow",
+			workflowVersion:       DeleteOnFailedFirstUpdateVersion,
+			firstUpdate:           true,
+			group:                 validGroup,
+			registerTaskQueuesErr: temporal.NewApplicationError("cannot invoke", "InvalidArgument"),
+			wantErrContains:       "cannot invoke",
+			wantCompleted:         true,
+		},
+		{
+			name:            "first update failing before the gated version continues as new without a spec",
+			workflowVersion: CheckWorkerControllerEnabledVersion,
+			firstUpdate:     true,
+			group:           validGroup,
+			validateSpecErr: temporal.NewApplicationError("bad external id", "InvalidArgument"),
+			wantErrContains: "bad external id",
+		},
+		{
+			name:            "failed update on an existing spec keeps it and continues as new",
+			workflowVersion: DeleteOnFailedFirstUpdateVersion,
+			group:           validGroup,
+			validateSpecErr: temporal.NewApplicationError("bad external id", "InvalidArgument"),
+			wantErrContains: "bad external id",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newEnabledTestEnv(t, tc.workflowVersion, true)
+			h.validateSpecErr = tc.validateSpecErr
+			h.registerTaskQueuesErr = tc.registerTaskQueuesErr
+			if tc.firstUpdate {
+				h.args.State.Spec = nil
+			}
+
+			var updateErr error
+			h.sendUpdate(time.Millisecond, iface.UpdateWorkerControllerInstance, "update-1",
+				&iface.UpdateWorkerControllerInstanceRequest{UpsertScalingGroups: map[string]iface.ScalingGroupSpecUpdate{"test": {Spec: tc.group}}},
+				&updateErr)
+
+			startTime := h.env.Now()
+			h.env.ExecuteWorkflow(h.testWorkflow, h.args)
+			elapsed := h.env.Now().Sub(startTime)
+
+			require.True(t, h.env.IsWorkflowCompleted())
+			require.ErrorContains(t, updateErr, tc.wantErrContains)
+			if tc.wantCompleted {
+				require.NoError(t, h.env.GetWorkflowError())
+				require.Less(t, elapsed, time.Second, "expected the workflow to complete without waiting out the pending timer")
+				return
+			}
+
+			var canErr *sdkworkflow.ContinueAsNewError
+			require.ErrorAs(t, h.env.GetWorkflowError(), &canErr)
+			var nextArgs iface.WorkerControllerInstanceWorkflowArgs
+			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
+			if tc.firstUpdate {
+				require.Nil(t, nextArgs.State.Spec)
+			} else {
+				require.NotNil(t, nextArgs.State.Spec)
+				require.Equal(t, []string{"workflow"}, sdkworkflow.DeterministicKeys(nextArgs.State.Spec.ScalingGroupSpecs))
+			}
 		})
 	}
 }
