@@ -23,7 +23,9 @@ import (
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
+	sdklog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/sdk"
@@ -49,6 +51,8 @@ type (
 		namespace             *namespace.Namespace
 		workflowserviceClient workflowservice.WorkflowServiceClient
 		staticConfig          *client.StaticConfig
+		clusterMetadata       cluster.Metadata
+		nsRegistry            namespace.Registry
 	}
 
 	// RequestContext aliases the compute-provider request context so activity
@@ -62,7 +66,12 @@ type (
 
 		Spec *iface.WorkerControllerInstanceSpec `json:"spec"`
 		// ScalingGroupsToSkipProviderValidation lists the scaling groups to skip provider validation for.
-		ScalingGroupsToSkipProviderValidation []string `json:"scaling_groups_to_skip_provider_validation,omitempty"`
+		ScalingGroupsToSkipProviderValidation []string  `json:"scaling_groups_to_skip_provider_validation,omitempty"`
+		ValidationTime                        time.Time `json:"validation_time"`
+	}
+
+	ValidateSpecActivityResponse struct {
+		Findings []iface.ConfigFinding `json:"findings,omitempty"`
 	}
 
 	InvokeWorkerActivityRequest struct {
@@ -176,12 +185,16 @@ func NewActivities(
 	dc *dynamicconfig.Collection,
 	workflowserviceClient workflowservice.WorkflowServiceClient,
 	staticConfig *client.StaticConfig,
+	clusterMetadata cluster.Metadata,
+	nsRegistry namespace.Registry,
 ) *Activities {
 	return &Activities{
 		dc:                    dc,
 		namespace:             namespace,
 		workflowserviceClient: workflowserviceClient,
 		staticConfig:          staticConfig,
+		clusterMetadata:       clusterMetadata,
+		nsRegistry:            nsRegistry,
 	}
 }
 
@@ -191,9 +204,9 @@ func (a *Activities) workerControllerEnabled() bool {
 	return client.WorkerControllerEnabled.Get(a.dc)(a.namespace.Name().String())
 }
 
-func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest) error {
+func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest) (*ValidateSpecActivityResponse, error) {
 	if req == nil || req.Spec == nil {
-		return temporal.NewApplicationError("Invalid activity request", "InvalidArgument")
+		return nil, temporal.NewApplicationError("Invalid activity request", "InvalidArgument")
 	}
 
 	logger := activity.GetLogger(ctx)
@@ -203,6 +216,8 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 	timeoutCtx, cancel := context.WithTimeout(ctx, validateSpecTimeout)
 	defer cancel()
 
+	findings := a.specFindings(logger, req.Spec, req.ValidationTime)
+
 	for key, entry := range req.Spec.ScalingGroupSpecs {
 		// Errors here are attributable to this specific scaling group's provider.
 		recordError, _, _ := newActivityRecorders(computeProviderMetrics(metricsHandler, entry.Compute.ProviderType))
@@ -210,28 +225,39 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 		// Without a regionId set for the worker controller instance, region_ids could never match and the group would be silently ignored.
 		if len(entry.RegionIds) > 0 && a.regionID() == "" {
 			recordError(wcimetrics.ErrorTypeInvalidRequest)
-			return temporal.NewApplicationError(fmt.Sprintf("%s: region_ids is not supported because this server has no region configured", key), "InvalidArgument")
+			return nil, temporal.NewApplicationError(fmt.Sprintf("%s: region_ids is not supported because this server has no region configured", key), "InvalidArgument")
 		}
 
 		provider, err := computeprovider.GetComputeProvider(timeoutCtx, entry.Compute.ProviderType, a.namespace.Name().String(), a.dc)
 		if err != nil {
 			recordError(wcimetrics.ErrorTypeComputeProviderFailed)
-			return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
+			return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
 		}
 		if provider == nil {
 			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
-			return temporal.NewApplicationError(fmt.Sprintf("%s: Could not instantiate compute provider with type '%s'", key, entry.Compute.ProviderType), "InvalidArgument")
+			msg := fmt.Sprintf("%s: Could not instantiate compute provider with type '%s'", key, entry.Compute.ProviderType)
+			findings = append(findings, errorFinding(key, iface.ConfigFindingTypeProviderNotSupported, msg, req.ValidationTime))
+			return nil, temporal.NewApplicationError(msg, "InvalidArgument", findings)
+		}
+
+		if !a.isProviderEnabledAcrossNamespaceClusters(logger, entry.Compute.ProviderType) {
+			recordError(wcimetrics.ErrorTypeComputeProviderNotEnabled)
+			msg := fmt.Sprintf("%s: compute provider '%s' is not enabled across all of the namespace's clusters", key, entry.Compute.ProviderType)
+			findings = append(findings, errorFinding(key, iface.ConfigFindingTypeProviderNotSupported, msg, req.ValidationTime))
+			return nil, temporal.NewApplicationError(msg, "InvalidArgument", findings)
 		}
 		logger.Debug("Validating compute provider", "scaling_group_name", key, "compute_provider_type", entry.Compute.ProviderType)
 		config := map[string]any{}
 		if err := sdk.PreferProtoDataConverter.FromPayload(entry.Compute.Config, &config); err != nil {
 			recordError(wcimetrics.ErrorTypeInvalidRequest)
-			return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
+			return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
 		}
 		if !slices.Contains(req.ScalingGroupsToSkipProviderValidation, key) {
 			if err := provider.ValidateConfig(timeoutCtx, req.RequestContext, config); err != nil {
 				recordError(wcimetrics.ErrorTypeInvalidRequest)
-				return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
+				msg := fmt.Sprintf("%s: %s", key, err.Error())
+				findings = append(findings, errorFinding(key, iface.ConfigFindingTypeProviderUnreachable, msg, req.ValidationTime))
+				return nil, temporal.NewApplicationErrorWithCause(msg, "InvalidArgument", err, findings)
 			}
 		}
 
@@ -239,33 +265,121 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 			scalingAlgo, err := scalingalgorithm.GetScalingAlgorithm(timeoutCtx, entry.Scaling.ScalingAlgorithm, a.dc)
 			if err != nil {
 				recordError(wcimetrics.ErrorTypeAlgorithmFailed)
-				return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
+				return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
 			}
 			if scalingAlgo == nil {
 				recordError(wcimetrics.ErrorTypeAlgorithmUnavailable)
-				return temporal.NewApplicationError(fmt.Sprintf("%s: Could not instantiate scaling algorithm with type '%s'", key, entry.Scaling.ScalingAlgorithm), "InvalidArgument")
+				return nil, temporal.NewApplicationError(fmt.Sprintf("%s: Could not instantiate scaling algorithm with type '%s'", key, entry.Scaling.ScalingAlgorithm), "InvalidArgument")
 			}
 			logger.Debug("Validating scaling algorithm", "scaling_algorithm_type", entry.Scaling.ScalingAlgorithm)
 			config := map[string]any{}
 			if err := sdk.PreferProtoDataConverter.FromPayload(entry.Scaling.Config, &config); err != nil {
 				recordError(wcimetrics.ErrorTypeInvalidRequest)
-				return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
+				return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
 			}
 			if err := scalingAlgo.ValidateConfig(timeoutCtx, config); err != nil {
 				recordError(wcimetrics.ErrorTypeInvalidRequest)
-				return temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err), "InvalidArgument", err)
+				return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err), "InvalidArgument", err)
 			}
 
 			compatibleLaunchStrategies := scalingAlgo.CompatibleLaunchStrategies()
 			if !slices.Contains(compatibleLaunchStrategies, provider.LaunchStrategy()) {
 				recordError(wcimetrics.ErrorTypeInvalidRequest)
-				return temporal.NewApplicationError(fmt.Sprintf("%s: Scaling Algorithm '%s' is not compatible with compute provider '%s'", key, entry.Scaling.ScalingAlgorithm, entry.Compute.ProviderType), "InvalidArgument")
+				return nil, temporal.NewApplicationError(fmt.Sprintf("%s: Scaling Algorithm '%s' is not compatible with compute provider '%s'", key, entry.Scaling.ScalingAlgorithm, entry.Compute.ProviderType), "InvalidArgument")
 			}
 		}
 	}
 
 	recordSuccess()
-	return nil
+	return &ValidateSpecActivityResponse{Findings: findings}, nil
+}
+
+func errorFinding(key string, findingType iface.ConfigFindingType, message string, validationTime time.Time) iface.ConfigFinding {
+	return iface.ConfigFinding{
+		Severity:       iface.ConfigFindingSeverityError,
+		Type:           findingType,
+		Message:        message,
+		ScalingGroup:   key,
+		ValidationTime: validationTime,
+	}
+}
+
+// specFindings reports concerns that do not make a spec invalid: a regionId the namespace has a
+// replica in that no scaling group serves, a group scoped to a regionId where the namespace never
+// runs, and a group not scoped to any regionId that could become the group that serves a future
+// replica unintentionally.
+func (a *Activities) specFindings(logger sdklog.Logger, spec *iface.WorkerControllerInstanceSpec, validationTime time.Time) []iface.ConfigFinding {
+	ns := a.currentNamespace()
+	if ns == nil || spec == nil {
+		logger.Warn("Skipping spec finding evaluation, no namespace or spec to check against")
+		return nil
+	}
+	clusters := ns.ClusterNames(namespace.EmptyBusinessID)
+	if len(clusters) == 0 {
+		return nil
+	}
+
+	var findings []iface.ConfigFinding
+	groupKeys := slices.Sorted(maps.Keys(spec.ScalingGroupSpecs))
+
+	// A group not scoped to any regionId is the expected shape on a single cluster; it only becomes
+	// a surprise fallback once the namespace has replicas, if it was never meant to be a catch-all.
+	if len(clusters) > 1 {
+		for _, key := range groupKeys {
+			if len(spec.ScalingGroupSpecs[key].RegionIds) > 0 {
+				continue
+			}
+			findings = append(findings, iface.ConfigFinding{
+				Severity:     iface.ConfigFindingSeverityWarning,
+				Type:         iface.ConfigFindingTypeUnscopedScalingGroup,
+				ScalingGroup: key,
+				Message: fmt.Sprintf(
+					"%s: no region_ids set, so this scaling group is the fallback for any regionId no other group covers, including replicas added later, where compute provider '%s' may not be able to run",
+					key, spec.ScalingGroupSpecs[key].Compute.ProviderType),
+				ValidationTime: validationTime,
+			})
+		}
+	}
+
+	nsRegionIds := a.clusterRegionIds(clusters)
+	if len(nsRegionIds) == 0 {
+		logger.Warn("Skipping the regionId coverage findings, not every cluster of the namespace has a region-id tag", "clusters", clusters)
+		return findings
+	}
+
+	for _, regionId := range slices.Sorted(slices.Values(nsRegionIds)) {
+		if spec.ServesRegionId(regionId) {
+			continue
+		}
+		message := "the namespace has a replica there but no scaling group serves it; a failover leaves this version without workers"
+		if len(nsRegionIds) == 1 {
+			message = "the namespace has a replica there but no scaling group serves it, so this version has no workers"
+		}
+		findings = append(findings, iface.ConfigFinding{
+			Severity:       iface.ConfigFindingSeverityWarning,
+			Type:           iface.ConfigFindingTypeUncoveredRegion,
+			RegionId:       regionId,
+			Message:        fmt.Sprintf("regionId %s: %s", regionId, message),
+			ValidationTime: validationTime,
+		})
+	}
+
+	for _, key := range groupKeys {
+		regionIds := spec.ScalingGroupSpecs[key].RegionIds
+		if len(regionIds) == 0 || slices.ContainsFunc(regionIds, func(r string) bool { return slices.Contains(nsRegionIds, r) }) {
+			continue
+		}
+		findings = append(findings, iface.ConfigFinding{
+			Severity:     iface.ConfigFindingSeverityWarning,
+			Type:         iface.ConfigFindingTypeUnmatchedScalingGroup,
+			ScalingGroup: key,
+			Message: fmt.Sprintf(
+				"%s: region_ids %v match no regionId the namespace runs in, so this scaling group is never selected", key, regionIds),
+			ValidationTime: validationTime,
+		})
+	}
+
+	return findings
 }
 
 func (a *Activities) InvokeWorkersToRegisterTaskQueues(ctx context.Context, req *InvokeWorkersToRegisterTaskQueuesRequest) (*InvokeWorkersToRegisterTaskQueuesResponse, error) {
