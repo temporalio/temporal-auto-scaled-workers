@@ -294,53 +294,6 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 	return &ValidateSpecActivityResponse{Findings: findings}, nil
 }
 
-// currentNamespace re-reads the namespace: the one captured when this worker started does not
-// follow replica changes, and only gets refetched on a worker restart.
-func (a *Activities) currentNamespace() *namespace.Namespace {
-	if a.namespace == nil || a.nsRegistry == nil {
-		return a.namespace
-	}
-	ns, err := a.nsRegistry.GetNamespaceByID(a.namespace.ID())
-	if err != nil {
-		return a.namespace
-	}
-	return ns
-}
-
-// isProviderEnabledAcrossNamespaceClusters reports whether the provider can run on every cloud the namespace replicates to.
-// The clouds and the cloud tag name come from StaticConfig, so leaving either unset skips this validation before any
-// namespace or cluster lookup. It is also skipped when we do not have the cloud information available for all of the
-// clusters (a.clusterClouds returns nil).
-func (a *Activities) isProviderEnabledAcrossNamespaceClusters(logger sdklog.Logger, providerType iface.ComputeProviderType) bool {
-	if a.staticConfig == nil || a.staticConfig.ClusterCloudTag == "" {
-		return true
-	}
-	enabledClouds, validationEnabled := a.staticConfig.EnabledCloudsPerComputeProvider[providerType]
-	if !validationEnabled {
-		return true
-	}
-
-	ns := a.currentNamespace()
-	if ns == nil {
-		// Without the namespace there is no way to tell, so reject rather than let an unsupported
-		// config through.
-		logger.Warn("Rejecting the compute provider, the namespace is not readable", "compute_provider_type", providerType)
-		return false
-	}
-	clusters := ns.ClusterNames(namespace.EmptyBusinessID)
-	nsClouds := a.clusterClouds(clusters)
-	if len(nsClouds) == 0 {
-		logger.Warn("Skipping the cross-cloud compute provider check, not every cluster of the namespace has a cloud tag", "clusters", clusters, "compute_provider_type", providerType)
-		return true
-	}
-	for _, cloud := range nsClouds {
-		if !slices.Contains(enabledClouds, cloud) {
-			return false
-		}
-	}
-	return true
-}
-
 func errorFinding(key string, findingType iface.ConfigFindingType, message string, validationTime time.Time) iface.ConfigFinding {
 	return iface.ConfigFinding{
 		Severity:       iface.ConfigFindingSeverityError,
