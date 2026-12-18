@@ -18,6 +18,7 @@ type (
 		StaticConfig      *client.StaticConfig `optional:"true"`
 		ClusterMetadata   cluster.Metadata     `optional:"true"`
 		NamespaceRegistry namespace.Registry   `optional:"true"`
+		WCIClient         client.Client
 	}
 
 	fxResult struct {
@@ -35,6 +36,6 @@ func NewResult(
 	params componentDeps,
 ) fxResult {
 	return fxResult{
-		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig, params.ClusterMetadata, params.NamespaceRegistry),
+		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig, params.ClusterMetadata, params.NamespaceRegistry, params.WCIClient),
 	}
 }
