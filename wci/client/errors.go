@@ -24,6 +24,15 @@ func isFailedPreconditionOrNotFound(err error) bool {
 }
 
 func isRetryableQueryError(err error) bool {
+	// History buffers only history.MaxBufferedQueryCount (default 1) consistent
+	// queries while a workflow task is in flight, and rejects any more with
+	// ResourceExhausted/BUSY_WORKFLOW ("consistent query buffer is full"). A WCI
+	// is often mid-task right after an update or continue-as-new, so retry.
+	var errResourceExhausted *serviceerror.ResourceExhausted
+	if errors.As(err, &errResourceExhausted) &&
+		errResourceExhausted.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW {
+		return true
+	}
 	var internalErr *serviceerror.Internal
 	return api.IsRetryableError(err) && !errors.As(err, &internalErr)
 }

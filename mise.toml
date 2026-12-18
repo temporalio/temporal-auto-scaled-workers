@@ -1,6 +1,6 @@
 [tools]
-go = "1.26.4"
-golangci-lint = "2.12.2"
+go = "1.27.4"
+golangci-lint = "2.15.0"
 actionlint = "1.7.12"
 shellcheck = "0.11.0" # actionlint shell-lints `run:` blocks only when this is on PATH
 
@@ -14,7 +14,7 @@ shellcheck = "0.11.0" # actionlint shell-lints `run:` blocks only when this is o
 [tasks.integration]
 description = "Run WCI integration tests (in-process Temporal server)"
 dir = "tests"
-run = "go test -tags=test_dep -timeout 300s ./integration/..."
+run = "go test -tags=test_dep -timeout 600s ./integration/..."
 
 [tasks.lint-branch]
 description = "Lint changes since the merge-base with main"

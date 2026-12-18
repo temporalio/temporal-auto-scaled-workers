@@ -94,6 +94,7 @@ func ValidateSpecWorkflow(
 		&ValidateSpecRequest{
 			RequestContext: RequestContext{NamespaceName: workflow.GetInfo(ctx).Namespace},
 			Spec:           &spec,
+			ValidationTime: workflow.Now(ctx),
 		},
 	).Get(ctx, nil)
 	if err != nil {

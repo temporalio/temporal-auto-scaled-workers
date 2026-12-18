@@ -25,10 +25,10 @@ const (
 // testcore.UseSuiteScopedCluster on the calling top-level test (see TestWCISuite). The worker
 // service is already enabled on suite-scoped clusters, so this lets every WCI scenario share one
 // cluster boot instead of each starting its own.
-func createWCITestEnv(t *testing.T) *testcore.TestEnv {
+func createWCITestEnv(t *testing.T, extra ...testcore.TestOption) *testcore.TestEnv {
 	t.Helper()
 
-	return testcore.NewEnv(t,
+	opts := []testcore.TestOption{
 		testcore.WithDynamicConfig(client.WorkerControllerEnabled, true),
 		testcore.WithDynamicConfig(client.WorkerControllerEnabledComputeProviders, []string{
 			string(iface.ComputeProviderTypeTestInvoke),
@@ -41,5 +41,6 @@ func createWCITestEnv(t *testing.T) *testcore.TestEnv {
 		// decisions (e.g. rate-based's +1 per backlog signal) deterministic in
 		// tests instead of depending on the 500ms batch window.
 		testcore.WithDynamicConfig(client.WorkerControllerMinSignalIntervalNoSyncMatchMilliseconds, 1),
-	)
+	}
+	return testcore.NewEnv(t, append(opts, extra...)...)
 }

@@ -129,3 +129,48 @@ func validateFloat64InMap(m map[string]any, key string, minValidValue float64) e
 	}
 	return nil
 }
+
+// getBoolFromMap reads a bool, or the string "true" or "false"; any other value returns defaultVal.
+func getBoolFromMap(m map[string]any, key string, defaultVal bool) bool {
+	if m == nil {
+		return defaultVal
+	}
+	switch val := m[key].(type) {
+	case bool:
+		return val
+	case string:
+		if b, ok := parseBoolString(val); ok {
+			return b
+		}
+	}
+	return defaultVal
+}
+
+func validateBoolInMap(m map[string]any, key string) error {
+	if m == nil {
+		return nil
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch val := v.(type) {
+	case bool:
+		return nil
+	case string:
+		if _, ok := parseBoolString(val); ok {
+			return nil
+		}
+	}
+	return serviceerror.NewInvalidArgumentf("%s must be a bool", key)
+}
+
+func parseBoolString(s string) (bool, bool) {
+	switch s {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}

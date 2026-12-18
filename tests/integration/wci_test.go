@@ -24,6 +24,7 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/tests/testcore"
 )
@@ -2086,7 +2087,10 @@ func testWCICannotDeleteRampingVersion(t *testing.T) {
 
 // Asserts thats you cannot delete a WDV if it is currently has status DRAINING.
 func testWCICannotDeleteDrainingVersion(t *testing.T) {
-	env := createWCITestEnv(t)
+	// v1 never runs workflows, so with the suite's 1s drainage grace period it
+	// can go DRAINING -> DRAINED before the delete below. Keep it DRAINING.
+	env := createWCITestEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.VersionDrainageStatusVisibilityGracePeriod, time.Minute))
 	ctx := env.Context()
 	cli := env.SdkClient()
 
@@ -2794,4 +2798,53 @@ func invalidTestScalingGroupUpdate() map[string]*computepb.ComputeConfigScalingG
 	return map[string]*computepb.ComputeConfigScalingGroupUpdate{
 		"default": invalidTestScalingGroupUpdate,
 	}
+}
+
+// testWCIValidateComputeConfigDryRun validates a config for a version with no WCI yet, which
+// starts a validate workflow and waits on its close event in history.
+func testWCIValidateComputeConfigDryRun(t *testing.T) {
+	// testcore turns raw history on; production leaves it off, which puts events in a different field.
+	t.Run("RawHistory", func(t *testing.T) {
+		runValidateComputeConfigDryRun(t, createWCITestEnv(t))
+	})
+	t.Run("DecodedHistory", func(t *testing.T) {
+		runValidateComputeConfigDryRun(t, createWCITestEnv(t,
+			testcore.WithWorkerService("runs the validate workflow"),
+			testcore.WithDynamicConfig(dynamicconfig.SendRawHistoryBetweenInternalServices, false)))
+	})
+}
+
+func runValidateComputeConfigDryRun(t *testing.T, env *testcore.TestEnv) {
+	cli := env.SdkClient()
+	namespace := env.Namespace().String()
+
+	validate := func(group *computepb.ComputeConfigScalingGroup) error {
+		// Well under the wait loop's own 35s deadline, so a missed close event fails here.
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		_, err := cli.WorkflowService().ValidateWorkerDeploymentVersionComputeConfig(ctx,
+			&workflowservice.ValidateWorkerDeploymentVersionComputeConfigRequest{
+				Namespace: namespace,
+				DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
+					DeploymentName: uuid.NewString(),
+					BuildId:        uuid.NewString(),
+				},
+				ComputeConfigScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{
+					"default": {ScalingGroup: group},
+				},
+				Identity: "test-identity",
+			})
+		return err
+	}
+
+	t.Run("Valid", func(t *testing.T) {
+		require.NoError(t, validate(validUpdatedComputeConfig().GetScalingGroups()["default"]))
+	})
+
+	t.Run("Invalid", func(t *testing.T) {
+		err := validate(invalidTestComputeConfig().GetScalingGroups()["default"])
+		var invalidArg *serviceerror.InvalidArgument
+		require.ErrorAs(t, err, &invalidArg)
+		require.NotContains(t, err.Error(), "deadline exceeded")
+	})
 }

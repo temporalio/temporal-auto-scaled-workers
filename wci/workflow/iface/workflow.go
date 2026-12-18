@@ -21,7 +21,8 @@ const (
 	WorkerControllerInstanceValidateWorkflowType = "temporal-sys-worker-controller-instance-validate-workflow"
 
 	// Namespace division
-	WorkerControllerInstanceNamespaceDivision = "TemporalWorkerControllerInstance"
+	WorkerControllerInstanceNamespaceDivision        = "TemporalWorkerControllerInstance"
+	WorkerControllerSessionInstanceNamespaceDivision = "TemporalWorkerControllerSessionInstance"
 
 	// Queries
 	QueryDescribeWorkerControllerInstance       = "describe-wci"
@@ -46,6 +47,17 @@ const (
 	// ValidationResult values
 	ValidationResultSuccess ValidationResult = "success"
 	ValidationResultFailed  ValidationResult = "failed"
+
+	// ConfigFindingSeverity values
+	ConfigFindingSeverityWarning ConfigFindingSeverity = "warning"
+	ConfigFindingSeverityError   ConfigFindingSeverity = "error"
+
+	// ConfigFindingType values
+	ConfigFindingTypeUncoveredRegion       ConfigFindingType = "uncovered_region"
+	ConfigFindingTypeUnmatchedScalingGroup ConfigFindingType = "unmatched_scaling_group"
+	ConfigFindingTypeUnscopedScalingGroup  ConfigFindingType = "unscoped_scaling_group"
+	ConfigFindingTypeProviderNotSupported  ConfigFindingType = "provider_not_supported"
+	ConfigFindingTypeProviderUnreachable   ConfigFindingType = "provider_unreachable"
 )
 
 var WorkerControllerInstanceVisibilityBaseListQuery = fmt.Sprintf(
@@ -76,6 +88,23 @@ type (
 		DeploymentName string                              `json:"deployment_name,omitempty"`
 		BuildId        string                              `json:"build_id,omitempty"`
 		State          *WorkerControllerInstanceLocalState `json:"state"`
+
+		// Session is set only for session WCIs. A nil value means this is a version WCI.
+		// It is carried through continue-as-new together with State.
+		Session *WorkerControllerInstanceSessionArgs `json:"session,omitempty"`
+	}
+
+	// WorkerControllerInstanceSessionArgs identifies the session a session WCI scales. The
+	// worker deployment version (parent version WCI) it takes its compute config from is
+	// WorkerControllerInstanceWorkflowArgs.DeploymentName / BuildId.
+	WorkerControllerInstanceSessionArgs struct {
+		// SessionID is the AgentCore runtime session ID.
+		SessionID string `json:"session_id,omitempty"`
+		// SessionQueue is the session sticky task queue name.
+		SessionQueue string `json:"session_queue,omitempty"`
+		// SessionNormalQueue is the normal task queue name the session sticky queue belongs to.
+		// Describing the sticky queue needs it. Optional: empty when sent by an older hook.
+		SessionNormalQueue string `json:"session_normal_queue,omitempty"`
 	}
 
 	WorkerControllerInstanceLocalState struct {
@@ -139,6 +168,21 @@ type (
 
 	ValidationResult string
 
+	ConfigFindingSeverity string
+
+	ConfigFindingType string
+
+	ConfigFinding struct {
+		Severity ConfigFindingSeverity `json:"severity"`
+		Type     ConfigFindingType     `json:"type"`
+		// Message is a human-readable description of the finding.
+		Message string `json:"message"`
+		// ScalingGroup and RegionId are empty when the finding is not about a particular one.
+		ScalingGroup   string    `json:"scaling_group,omitempty"`
+		RegionId       string    `json:"region_id,omitempty"`
+		ValidationTime time.Time `json:"validation_time"`
+	}
+
 	ValidationStatus struct {
 		// LastValidationTime is the time of the last validation attempt.
 		LastValidationTime time.Time `json:"last_validation_time"`
@@ -146,6 +190,8 @@ type (
 		Status ValidationResult `json:"status"`
 		// ErrMessage is a description of any encountered validation errors. It should be empty if validation succeeded.
 		ErrMessage string `json:"err_message,omitempty"`
+		// Findings are the concerns found by the last validation. Empty if it found none.
+		Findings []ConfigFinding `json:"findings,omitempty"`
 	}
 
 	SignalTaskAddRequest struct {
@@ -155,6 +201,10 @@ type (
 		IsSyncMatch                 bool `json:"is_sync_match"`
 		SyncMatchSignalsSinceLast   int  `json:"sync_match_signals_batched,omitempty"`
 		NoSyncMatchSignalsSinceLast int  `json:"no_sync_match_signals_batched,omitempty"`
+
+		// LoadedSingleSessionQueues is matching's estimate of loaded single-session sticky partitions in the
+		// namespace, as observed on the task add that sent this signal. Not used by the workflow yet.
+		LoadedSingleSessionQueues int64 `json:"loaded_single_session_queues,omitempty"`
 	}
 
 	WorkerControllerInstanceMemo struct {
@@ -164,19 +214,39 @@ type (
 	}
 )
 
-func NewValidationStatusSuccess(t time.Time) *ValidationStatus {
+func NewValidationStatusSuccess(t time.Time, findings []ConfigFinding) *ValidationStatus {
 	return &ValidationStatus{
 		LastValidationTime: t,
 		Status:             ValidationResultSuccess,
+		Findings:           findings,
 	}
 }
 
-func NewValidationStatusFailed(t time.Time, msg string) *ValidationStatus {
+func NewValidationStatusFailed(t time.Time, msg string, findings ...ConfigFinding) *ValidationStatus {
 	return &ValidationStatus{
 		LastValidationTime: t,
 		Status:             ValidationResultFailed,
 		ErrMessage:         msg,
+		Findings:           findings,
 	}
+}
+
+func (a *WorkerControllerInstanceWorkflowArgs) IsSession() bool {
+	return a != nil && a.Session != nil
+}
+
+func (s *WorkerControllerInstanceSessionArgs) Validate() error {
+	if s == nil {
+		return errors.New("session args are required")
+	}
+	var errs []error
+	if s.SessionID == "" {
+		errs = append(errs, errors.New("session ID is required"))
+	}
+	if s.SessionQueue == "" {
+		errs = append(errs, errors.New("session queue is required"))
+	}
+	return errors.Join(errs...)
 }
 
 func DecodeWorkerControllerInstanceMemo(memo *commonpb.Memo) (*WorkerControllerInstanceMemo, error) {

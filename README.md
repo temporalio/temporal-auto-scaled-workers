@@ -21,6 +21,7 @@ Multiple **scaling groups** can be defined per WCI, each mapping a set of task q
 | AWS AgentCore | `aws-agentcore` | Invoke (one-off) |
 | AWS ECS | `aws-ecs` | Worker set (managed scaling) |
 | GCP Cloud Run | `gcp-cloud-run` | Worker set |
+| Modal Functions | `modal-function` | Invoke (one-off) |
 | Kubernetes | `k8s` | Worker set (dev/test only) |
 | Subprocess | `subprocess` | Invoke (dev/test only) |
 
@@ -36,6 +37,7 @@ Dev/test-only providers are excluded by default; build with `-tags computeprovid
 | Algorithm | Type string | Description |
 |---|---|---|
 | No-sync | `no-sync` | Scales up when backlog or arrival rate exceeds thresholds; cools down between invocations |
+| Rate Based | `rate-based` | Scales up and down with backlog to configured max/min with scaling/cooling controls |
 
 ## Configuration
 
@@ -50,6 +52,10 @@ Dev/test-only providers are excluded by default; build with `-tags computeprovid
 | `WorkerControllerAWSIntermediaryRoles` | `[]` | IAM role chain for AWS STS |
 | `WorkerControllerGCPIntermediaryServiceAccounts` | `[]` | Service account chain for GCP |
 | `WorkerControllerAWSRequireRoleAndExternalID` | `true` | Enforce role + external ID on AWS configs |
+| `WorkerControllerModalCredentialReloadLimit` | `2` | Re-reads of a grant Modal rejected before a cooldown |
+| `WorkerControllerModalCredentialReloadCooldownSeconds` | `900` | Cooldown after the reload limit |
+| `WorkerControllerModalCredentialMaxAgeSeconds` | `3600` | Age at which cached credentials are checked for a newer grant |
+| `WorkerControllerModalClientIdleTimeoutSeconds` | `1800` | How long an unused Modal connection stays open |
 
 ## Spec Format
 
@@ -109,6 +115,7 @@ Each group covers a set of `task_types`, or none to act as a catch-all, and opti
 A group with `region_ids` is only used by a worker controller whose regionId is one of them, which in a replicated namespace is where the namespace is active; groups without them apply in any region.
 In the example above, workflow tasks use the `us-west-2` Lambda while the namespace is active in `aws-us-west-2`, and the `us-east-1` Lambda anywhere else.
 The worker controller gets its region from a `*client.StaticConfig` that the server it runs in provides through fx; without one, specs that set `region_ids` are rejected.
+The same config also carries the tag names to use from cluster info to retrieve what a cluster's cloud and region are, which are used to validate compute config against all of the namespace's regionIds and also to validate compatibility of a compute provider across the namespace's clouds.
 
 For each task type, the serving group is the first match in this order:
 
@@ -118,6 +125,23 @@ For each task type, the serving group is the first match in this order:
 4. The catch-all group without `region_ids`
 
 Within each region, and among groups without `region_ids` (including the catch-all group without any region set), a task type may appear in at most one group and at most one group may be a catch-all. A catch-all must serve at least one task type where it applies, so a spec whose other groups list workflow, activity and nexus everywhere the catch-all applies is rejected. Every region that some group lists must serve the same task types, so a failover can't leave a task type without compute. The `scaling` block is optional; omitting it leaves the group with the default scaling configuration for the given compute provider.
+
+### `modal-function` compute provider config
+
+| Key | Required | Description |
+|---|---|---|
+| `app_name` | yes | Deployed Modal App name |
+| `function_name` | yes | Function in the App that runs a worker |
+| `environment` | yes | Modal environment the App is deployed in |
+| `workspace_id` | no | Modal workspace to use when the host supplies per-workspace credentials |
+| `version` | no | Pins a deployed App version; omitted uses the latest deployment |
+
+Modal Functions are invoke-based, so they pair with the `no-sync` algorithm.
+
+#### Credentials
+
+The Modal SDK finds its own credentials: `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or `~/.modal.toml`. Functions run in the workspace those credentials belong to.
+A host can instead supply Modal OAuth credentials (client ID, signing key and refresh token) per namespace and workspace by replacing the `modal.SecretSource` in the fx graph with `fx.Decorate`; only then is `workspace_id` used.
 
 ### `no-sync` algorithm config
 
@@ -131,6 +155,7 @@ Within each region, and among groups without `region_ids` (including the catch-a
 | `suppress_scale_up_ms` | `120000` | How long each confirming poll suppresses scale-up for. Must be greater than `suppress_poll_interval_ms` when `scale_up_dispatch_rate_epsilon > 0`. |
 | `suppress_poll_interval_ms` | `90000` | Metrics poll interval while any queue type is suppressed. |
 | `metrics_poll_interval_ms` | `60000` | How often to poll task queue metrics |
+| `invoke_per_task` | `false` | Bool. When `true`, each task-add signal invokes one worker per no-sync task it reports, with no cooloff and no suppression, so every session-starting task gets its own worker. `scale_up_cooloff_ms` then only gates poll-driven scale-ups. Can't be combined with `scale_up_dispatch_rate_epsilon`, `scale_up_dispatch_rate_epsilon_confirm_ms`, `suppress_scale_up_ms` or `suppress_poll_interval_ms`. |
 
 ## Client API
 
