@@ -10,7 +10,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	smithy "github.com/aws/smithy-go"
@@ -96,14 +95,17 @@ func classifyAWSRejection(code string) FailureClass {
 // Every input here comes from worker-controller's own configuration, so all of its
 // failures are marked errWCIOwned.
 func buildBaseAWSConfig(ctx context.Context, region string, intermediaryRoles [][]client.AWSIAMRoleRequest) (aws.Config, error) {
-	awsConfig, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return aws.Config{}, fmt.Errorf("%w: failed to load AWS config: %w", errWCIOwned, err)
-	}
+	cfg, _, err := buildBaseAWSConfigWithKeys(ctx, region, intermediaryRoles)
+	return cfg, err
+}
 
+// buildBaseAWSConfigWithKeys also returns the cache keys of the selected chain so
+// callers can evict it when the cached credentials are rejected.
+func buildBaseAWSConfigWithKeys(ctx context.Context, region string, intermediaryRoles [][]client.AWSIAMRoleRequest) (aws.Config, []string, error) {
 	// the AWS compute providers support role chaining to enable abstracting the role the temporal server has
 	// from the role that can assume the final execution/invocation role. This might be used in more complex
 	// setups to allow for rotating the AWS accounts used for both ends. Basically emulating service principals.
+	var chain []client.AWSIAMRoleRequest
 	for _, step := range intermediaryRoles {
 		if len(step) == 0 {
 			continue
@@ -112,25 +114,41 @@ func buildBaseAWSConfig(ctx context.Context, region string, intermediaryRoles []
 		// At each stage of the role chaining, one of multiple roles might be chosen to proceed. This allows for load balancing
 		// requests across roles/accounts and reduces the impact of any of these accounts failing (until it is removed from the config).
 		req := step[rand.Intn(len(step))]
-		if err = validateRoleARN(req.RoleARN); err != nil {
-			return aws.Config{}, fmt.Errorf("%w: invalid intermediary role: %w", errWCIOwned, err)
+		if err := validateRoleARN(req.RoleARN); err != nil {
+			return aws.Config{}, nil, fmt.Errorf("%w: invalid intermediary role: %w", errWCIOwned, err)
 		}
 		if req.RoleSessionName == "" {
-			return aws.Config{}, fmt.Errorf("%w: empty role session name for intermediary role", errWCIOwned)
+			return aws.Config{}, nil, fmt.Errorf("%w: empty role session name for intermediary role", errWCIOwned)
 		}
-
-		awsConfig, err = assumeRoleWithRequest(ctx, awsConfig, &req)
-		if err != nil {
-			return aws.Config{}, fmt.Errorf("%w: error assuming intermediary role: %w", errWCIOwned, err)
-		}
+		chain = append(chain, req)
 	}
-	return awsConfig, nil
+
+	awsConfig, err := baseConfigCache.get(ctx, region)
+	if err != nil {
+		return aws.Config{}, nil, fmt.Errorf("%w: failed to load AWS config: %w", errWCIOwned, err)
+	}
+	if len(chain) == 0 {
+		return awsConfig, nil, nil
+	}
+
+	keys := intermediaryChainKeys(region, chain)
+	for i, req := range chain {
+		awsConfig = intermediaryCache.getOrCreate(keys[i], awsConfig, req)
+	}
+	// Resolve eagerly so intermediary failures keep surfacing here as WCI-owned.
+	if _, err = awsConfig.Credentials.Retrieve(ctx); err != nil {
+		if isAWSAuthError(err) {
+			intermediaryCache.evict(keys)
+		}
+		return aws.Config{}, nil, fmt.Errorf("%w: error assuming intermediary role: %w", errWCIOwned, err)
+	}
+	return awsConfig, keys, nil
 }
 
 // buildAWSConfig loads the default AWS config for the given region, applies any
 // intermediary role chain, then optionally assumes a final role.
 func buildAWSConfig(ctx context.Context, region, roleARN string, externalID *string, intermediaryRoles [][]client.AWSIAMRoleRequest) (aws.Config, error) {
-	awsConfig, err := buildBaseAWSConfig(ctx, region, intermediaryRoles)
+	awsConfig, chainKeys, err := buildBaseAWSConfigWithKeys(ctx, region, intermediaryRoles)
 	if err != nil {
 		return aws.Config{}, err
 	}
@@ -141,6 +159,11 @@ func buildAWSConfig(ctx context.Context, region, roleARN string, externalID *str
 			ExternalID:      externalID,
 		})
 		if err != nil {
+			// Evict only when the cached intermediary creds themselves are rejected; a shared
+			// chain must not be evicted by one tenant's broken trust policy (AccessDenied).
+			if isAWSCallerCredentialError(err) {
+				intermediaryCache.evict(chainKeys)
+			}
 			return aws.Config{}, err
 		}
 	}
@@ -172,15 +195,26 @@ var verifyExternalIDEnforcedFn = verifyExternalIDEnforced
 
 // verifyExternalIDEnforced builds the base config then delegates to checkExternalIDEnforced.
 func verifyExternalIDEnforced(ctx context.Context, region, roleARN string, intermediaryRoles [][]client.AWSIAMRoleRequest) error {
-	baseConfig, err := buildBaseAWSConfig(ctx, region, intermediaryRoles)
+	baseConfig, chainKeys, err := buildBaseAWSConfigWithKeys(ctx, region, intermediaryRoles)
 	if err != nil {
 		return err
 	}
-	return checkExternalIDEnforced(ctx, sts.NewFromConfig(baseConfig), roleARN)
+	err = checkExternalIDEnforced(ctx, newSTSClientFn(baseConfig), roleARN)
+	// The expected AccessDenied comes back as nil, so any auth error left here
+	// means the cached intermediary creds were rejected.
+	if err != nil && isAWSAuthError(err) {
+		intermediaryCache.evict(chainKeys)
+	}
+	return err
+}
+
+// newSTSClientFn builds the client for uncached calls (user role, external-ID probe).
+var newSTSClientFn = func(cfg aws.Config) stsAPI {
+	return sts.NewFromConfig(cfg)
 }
 
 func assumeRoleWithRequest(ctx context.Context, cfg aws.Config, req *client.AWSIAMRoleRequest) (aws.Config, error) {
-	stsClient := sts.NewFromConfig(cfg)
+	stsClient := newSTSClientFn(cfg)
 
 	input := &sts.AssumeRoleInput{
 		RoleArn:         aws.String(req.RoleARN),
