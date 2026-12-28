@@ -30,7 +30,18 @@ type (
 
 var Module = fx.Options(
 	fx.Provide(NewResult),
+	fx.Provide(NewComputeResult),
 )
+
+type computeResult struct {
+	fx.Out
+	Component workercommon.WorkerComponent `group:"workerComponent"`
+}
+
+func NewComputeResult(dc *dynamicconfig.Collection) (computeResult, error) {
+	c, err := NewComputeWorkerComponent(dc)
+	return computeResult{Component: c}, err
+}
 
 func NewResult(
 	dc *dynamicconfig.Collection,
