@@ -35,7 +35,7 @@ func newTimerSelectorTest(t *testing.T) *timerSelectorTest {
 	rt := &timerSelectorTest{
 		t:          t,
 		env:        suite.NewTestWorkflowEnvironment(),
-		activities: NewActivities(nil, nil, nil, nil, nil, nil),
+		activities: NewActivities(nil, nil, nil, nil, nil, nil, nil),
 		args: &iface.WorkerControllerInstanceWorkflowArgs{
 			NamespaceName:  "test-namespace",
 			DeploymentName: "test-deployment",
@@ -166,12 +166,19 @@ func TestContinueAsNewCarriesBufferedTaskAddSignals(t *testing.T) {
 	require.ErrorAs(t, rt.run(), &canErr)
 	var nextArgs iface.WorkerControllerInstanceWorkflowArgs
 	require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
-	require.Equal(t, signalsSent, rt.signalsProcessed+len(nextArgs.State.PendingTaskAddSignals))
+	// The channel rolls up into one entry per task queue, which counts the events merged into it.
+	carriedNoSync := 0
+	for _, req := range nextArgs.State.PendingTaskAddSignals {
+		carriedNoSync += req.NoSyncMatchSignalsSinceLast
+	}
+	each := namedTaskAddSignal("workflow").NoSyncMatchSignalsSinceLast
+	require.Equal(t, signalsSent*each, rt.signalsProcessed*each+carriedNoSync)
+	require.Less(t, len(nextArgs.State.PendingTaskAddSignals), signalsSent-rt.signalsProcessed)
 }
 
 // Processing frees a slot before the pull, so a signal pulled into a full queue isn't dropped.
 func TestProcessTaskAddBatchDoesNotDropFromFullQueue(t *testing.T) {
-	activities := NewActivities(nil, nil, nil, nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil, nil, nil, nil)
 	args := newSignalQueueTestArgs(queuedTaskAddSignals(maxPendingTaskAddSignals)...)
 
 	testWorkflow := func(ctx sdkworkflow.Context, args *iface.WorkerControllerInstanceWorkflowArgs) ([]string, error) {
@@ -215,7 +222,7 @@ func TestProcessTaskAddBatchDoesNotDropFromFullQueue(t *testing.T) {
 
 // A delete landing mid-batch must stop further task-add processing, so nothing scales up after it.
 func TestProcessTaskAddBatchStopsAfterDelete(t *testing.T) {
-	activities := NewActivities(nil, nil, nil, nil, nil, nil)
+	activities := NewActivities(nil, nil, nil, nil, nil, nil, nil)
 	args := newSignalQueueTestArgs(queuedTaskAddSignals(5)...)
 
 	var runner *WorkflowRunner

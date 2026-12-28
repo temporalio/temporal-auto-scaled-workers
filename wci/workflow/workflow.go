@@ -3,6 +3,7 @@ package workflow
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ const (
 	InvokeWorkerActivityTimeout                  = 2 * time.Minute
 	UpdateWorkerSetSizeActivityTimeout           = 2 * time.Minute
 	RegisterTaskQueuesViaWorkersActivityTimeout  = 30 * time.Second
+	MigrateToCHASMActivityTimeout                = 15 * time.Second
 
 	periodicValidationInterval = 6 * time.Hour
 
@@ -48,6 +50,12 @@ const (
 	// signal alone in signalSelector, so the timers never share a Select with the always ready
 	// signal under sustained load. The poll deadline is persisted across CaN.
 	timerSelectorPatch = "timerSelector"
+
+	// workerSetTargetCheck: specs where two groups resize the same worker set are rejected.
+	workerSetTargetCheckPatch = "workerSetTargetCheck"
+
+	// conflictTokenRotation: each update rotates the conflict token, checked again under the lock.
+	conflictTokenRotationPatch = "conflictTokenRotation"
 )
 
 type WorkerControllerInstanceWorkflowVersion int64
@@ -75,6 +83,9 @@ const (
 	// Skip most mutating operations on the version workflow if
 	// workercontroller.enabled is false in the dynamic config.
 	CheckWorkerControllerEnabledVersion
+
+	// At the CaN boundary, hand the WCI to CHASM when the migration gate is open.
+	MigrateToCHASMVersion
 )
 
 type (
@@ -93,7 +104,12 @@ type (
 		metrics sdkclient.MetricsHandler
 		lock    workflow.Mutex
 
-		deleteInstance                   bool
+		deleteInstance bool
+		handoverState
+		// preparingHandover: CHASM is preparing, and the run still scales on task-adds.
+		preparingHandover bool
+		// CHASM-queued task-adds applied in this run; QueryCHASMTaskAdds only.
+		appliedCHASMTaskAdds             int
 		unsafeWorkerControllerEnabled    func() bool
 		unsafeMaxVersion                 func() int
 		unsafePeriodicValidationInterval func() time.Duration
@@ -170,6 +186,22 @@ func Workflow(
 func (d *WorkflowRunner) run(ctx workflow.Context) error {
 	var err error
 
+	if d.PendingMigration != nil {
+		if err := d.rejectUpdatesWhilePending(ctx); err != nil {
+			return err
+		}
+		activated, err := d.awaitMigrationActivation(ctx)
+		if err != nil {
+			return err
+		}
+		if !activated {
+			d.returnTaskAddsToCHASM(ctx)
+			return nil
+		}
+	} else if err := d.acceptRetriedActivation(ctx); err != nil {
+		return err
+	}
+
 	// Create a Context to use for periodic background tasks.
 	// This allows us to cancel these tasks when the WCI is deleted.
 	timerCtx, cancelTimerTasks := workflow.WithCancel(ctx)
@@ -217,6 +249,13 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 		return err
 	}
 
+	if err = workflow.SetQueryHandler(ctx, iface.QueryCHASMTaskAdds, func() (*iface.CHASMTaskAddsResponse, error) {
+		return &iface.CHASMTaskAddsResponse{AppliedSeq: d.AppliedCHASMTaskAddSeq, Applied: d.appliedCHASMTaskAdds}, nil
+	}); err != nil {
+		return err
+	}
+
+	// Registering runs queued updates at once, so the state must be set up first.
 	if err = workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateWorkerControllerInstance, d.handleUpdateInstance, workflow.UpdateHandlerOptions{Validator: d.validateUpdateInstance}); err != nil {
 		return err
 	}
@@ -224,6 +263,9 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 		return err
 	}
 	if err = workflow.SetUpdateHandlerWithOptions(ctx, iface.ValidateWorkerControllerInstanceSpec, d.handleValidateSpec, workflow.UpdateHandlerOptions{Validator: d.validateValidateSpec}); err != nil {
+		return err
+	}
+	if err = workflow.SetUpdateHandlerWithOptions(ctx, iface.UpdateMigrateToCHASM, d.handleMigrateToCHASM, workflow.UpdateHandlerOptions{Validator: d.validateMigrateToCHASM}); err != nil {
 		return err
 	}
 
@@ -345,11 +387,13 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 	// we pass the current state as input to the next workflow execution, resulting in a new
 	// workflow history with just two initial events. This minimizes the risk of NDE (Non-Deterministic Execution)
 	// errors during server rollbacks.
-	if !d.limitPendingTaskAddSignals {
-		d.drainPendingTaskAddSignals()
-	} else {
-		d.drainTaskAddSignalChannelToQueue()
+	d.drainTaskAddSignalsForCaN()
+
+	if d.migrateToCHASM(ctx) {
+		return nil
 	}
+	// Task-adds signalled after a failed handover froze are still on the channel.
+	d.drainTaskAddSignalsForCaN()
 
 	return workflow.NewContinueAsNewError(ctx, iface.WorkerControllerInstanceWorkflowType, d.WorkerControllerInstanceWorkflowArgs)
 }
@@ -394,6 +438,9 @@ func (d *WorkflowRunner) hasQueuedTaskAdds() bool {
 func (d *WorkflowRunner) validateValidateSpec(args *iface.ValidateSpecRequest) error {
 	// Unlike validateUpdateInstance, an empty request is valid here.
 	// It allows validating the current configuration rather than a dry-run of changes.
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	return d.ensureNotDeleted()
 }
 
@@ -421,7 +468,7 @@ func (d *WorkflowRunner) handleValidateSpec(ctx workflow.Context, args *iface.Va
 	var activityResp ValidateSpecActivityResponse
 	validationTime := workflow.Now(ctx)
 	if updatedSpec != nil {
-		if err := updatedSpec.Validate(); err != nil {
+		if err := validateSpec(ctx, updatedSpec); err != nil {
 			d.updateMetric(wcimetrics.UpdateTypeValidateSpec).recordFailure(wcimetrics.ErrorTypeInvalidSpec)
 
 			return nil, serviceerror.NewInvalidArgumentf("%s", err.Error())
@@ -462,6 +509,9 @@ func (d *WorkflowRunner) handleValidateSpec(ctx workflow.Context, args *iface.Va
 }
 
 func (d *WorkflowRunner) validateUpdateInstance(args *iface.UpdateWorkerControllerInstanceRequest) error {
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	if err := d.ensureNotDeleted(); err != nil {
 		return err
 	}
@@ -494,6 +544,16 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		d.lock.Unlock()
 	}()
 
+	// Patched: a run that applied two same-token updates under the old code must replay the same way.
+	nextToken := args.ConflictToken
+	if workflow.GetVersion(ctx, conflictTokenRotationPatch, workflow.DefaultVersion, 1) > workflow.DefaultVersion {
+		// Again under the lock: two updates holding the same token can both pass the validator.
+		if args.ConflictToken != nil && !bytes.Equal(args.ConflictToken, d.State.ConflictToken) {
+			return nil, temporal.NewApplicationError("conflict token mismatch", iface.ErrFailedPrecondition)
+		}
+		nextToken = nextConflictToken(d.State.ConflictToken, workflow.GetCurrentUpdateInfo(ctx).ID)
+	}
+
 	updatedSpec, scalingGroupsWithoutComputeProviderChanges, err := iface.BuildUpdatedSpec(d.State.Spec, args)
 	if err != nil {
 		d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordFailure(wcimetrics.ErrorTypeBuildUpdatedSpecFailure)
@@ -506,7 +566,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 		// that way no orphaned workflows stick around and waste cycles
 		if len(updatedSpec.ScalingGroupSpecs) == 0 {
 			d.markDeleted()
-			d.State.ConflictToken = args.ConflictToken
+			d.State.ConflictToken = nextToken
 			d.State.Spec = updatedSpec
 
 			d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordSuccess()
@@ -516,7 +576,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 
 		validationTime := workflow.Now(ctx)
 
-		if err := updatedSpec.Validate(); err != nil {
+		if err := validateSpec(ctx, updatedSpec); err != nil {
 			d.updateMetric(wcimetrics.UpdateTypeUpdateInstance).recordFailure(wcimetrics.ErrorTypeInvalidSpec)
 			return nil, serviceerror.NewInvalidArgumentf("%s", err.Error())
 		}
@@ -577,7 +637,7 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 			d.State.ValidationStatus = iface.NewValidationStatusSuccess(validationTime, findings)
 		}
 		d.signalVersionWorkflow(ctx)
-		d.State.ConflictToken = args.ConflictToken
+		d.State.ConflictToken = nextToken
 		d.State.Spec = updatedSpec
 	}
 
@@ -587,6 +647,9 @@ func (d *WorkflowRunner) handleUpdateInstance(ctx workflow.Context, args *iface.
 }
 
 func (d *WorkflowRunner) validateDeleteInstance(args *iface.DeleteWorkerControllerInstanceRequest) error {
+	if err := d.ensureNotMigrating(); err != nil {
+		return err
+	}
 	if err := d.ensureNotDeleted(); err != nil {
 		return err
 	}
@@ -798,6 +861,11 @@ func (d *WorkflowRunner) handleActions(ctx workflow.Context, actions []scalingal
 				p.operationMetric(wcimetrics.OperationTypeDeferredScalingDecision).recordSkipped(wcimetrics.SkippedReasonInvalidCount)
 				continue
 			}
+			// It fetches metrics, which the handover doesn't do; the status update stays.
+			if d.preparingHandover {
+				p.operationMetric(wcimetrics.OperationTypeDeferredScalingDecision).recordSkipped(wcimetrics.SkippedReasonMigrating)
+				continue
+			}
 			if taskAddRequest == nil {
 				d.logger.Error("Deferred scaling decision cannot be handled without source task-add request; dropping (only ProcessTaskAdd may return ActionTypeDeferredScalingDecision)", "scaling_group_key", action.ScalingGroupKey)
 				p.operationMetric(wcimetrics.OperationTypeDeferredScalingDecision).recordSkipped(wcimetrics.SkippedReasonNoSourceRequest)
@@ -979,22 +1047,52 @@ func (d *WorkflowRunner) drainTaskAddSignalChannelToQueue() {
 	}
 }
 
-func (d *WorkflowRunner) drainPendingTaskAddSignals() {
-	if d.State == nil || d.signalHandler == nil || d.signalHandler.taskAddSignalChannel == nil {
+// drainTaskAddSignalsForCaN rolls the channel into new queue entries, one per task queue; entries already in the
+// queue may have been sent with an activation, so they never change.
+func (d *WorkflowRunner) drainTaskAddSignalsForCaN() {
+	if d.signalHandler == nil || d.signalHandler.taskAddSignalChannel == nil {
 		return
 	}
-
+	if d.State == nil {
+		d.State = &iface.WorkerControllerInstanceLocalState{}
+	}
+	open := len(d.State.PendingTaskAddSignals)
 	for {
 		var req *iface.SignalTaskAddRequest
 		if !d.signalHandler.taskAddSignalChannel.ReceiveAsync(&req) {
 			return
 		}
 		if req == nil {
+			d.logger.Warn("Received nil task-add signal request; dropping")
+			d.signalMetric(wcimetrics.SignalTypeTaskAdd).recordSkipped(wcimetrics.SkippedReasonInvalidRequest)
 			continue
 		}
-		d.State.PendingTaskAddSignals = append(d.State.PendingTaskAddSignals, req)
+		if d.limitPendingTaskAddSignals && len(d.State.PendingTaskAddSignals) >= maxPendingTaskAddSignals && !hasOpenEntry(d.State.PendingTaskAddSignals[open:], req) {
+			d.logger.Warn("Dropping task-add signal because pending signal queue is full", "queue_size", len(d.State.PendingTaskAddSignals), "task_queue", req.TaskQueueName)
+			d.signalMetric(wcimetrics.SignalTypeTaskAdd).recordSkipped(wcimetrics.SkippedReasonQueueFull)
+			continue
+		}
+		d.State.PendingTaskAddSignals, _ = iface.RollUpTaskAdd(d.State.PendingTaskAddSignals, open, req)
 		d.stateChanged = true
 	}
+}
+
+func hasOpenEntry(open []*iface.SignalTaskAddRequest, req *iface.SignalTaskAddRequest) bool {
+	for _, q := range open {
+		if q != nil && q.TaskQueueName == req.TaskQueueName && q.TaskQueueType == req.TaskQueueType {
+			return true
+		}
+	}
+	return false
+}
+
+// nextConflictToken is unique per update and replay-stable; workflow.Now alone repeats for updates
+// handled in the same workflow task.
+func nextConflictToken(prev []byte, updateID string) []byte {
+	h := sha256.New()
+	h.Write(prev)
+	h.Write([]byte(updateID))
+	return h.Sum(nil)[:16]
 }
 
 func (d *WorkflowRunner) shouldContinueAsNew(ctx workflow.Context) bool {
@@ -1149,4 +1247,15 @@ func findingsFromError(appErr *temporal.ApplicationError) []iface.ConfigFinding 
 		return nil
 	}
 	return findings
+}
+
+// validateSpec runs the spec checks, gating ones added later so replayed handlers decide as they did.
+func validateSpec(ctx workflow.Context, spec *iface.WorkerControllerInstanceSpec) error {
+	if err := spec.Validate(); err != nil {
+		return err
+	}
+	if workflow.GetVersion(ctx, workerSetTargetCheckPatch, workflow.DefaultVersion, 1) > workflow.DefaultVersion {
+		return spec.ValidateWorkerSetTargets()
+	}
+	return nil
 }

@@ -313,6 +313,17 @@ func TestValidateRejectsCatchAllThatServesNothing(t *testing.T) {
 	}
 }
 
+func TestValidateNexusProvider(t *testing.T) {
+	scaling := &ScalingAlgorithmSpec{ScalingAlgorithm: ScalingAlgorithmNoSync}
+	validate := func(endpoint string, scaling *ScalingAlgorithmSpec) error {
+		group := ScalingGroupSpec{Compute: ComputeProviderSpec{ProviderType: ComputeProviderTypeNexus, NexusEndpoint: endpoint}, Scaling: scaling}
+		return (&WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]ScalingGroupSpec{"g": group}}).Validate()
+	}
+	require.NoError(t, validate("ep", scaling))
+	require.ErrorContains(t, validate("", scaling), "needs a nexus endpoint")
+	require.ErrorContains(t, validate("ep", nil), "needs a scaling algorithm")
+}
+
 func TestValidateRegionsServeSameTaskTypes(t *testing.T) {
 	gcp := []string{"gcp-us-central1"}
 	tests := []struct {
@@ -413,6 +424,16 @@ func TestBuildUpdatedSpecScalingGroupsWithoutComputeProviderChanges(t *testing.T
 	_, skip, err = BuildUpdatedSpec(current, &UpdateWorkerControllerInstanceRequest{})
 	require.NoError(t, err)
 	assert.Nil(t, skip, "a request without changes skips no group")
+
+	nexus := testGroup(nil, wf)
+	nexus.Compute = ComputeProviderSpec{ProviderType: ComputeProviderTypeNexus, NexusEndpoint: "old"}
+	moved := nexus
+	moved.Compute.NexusEndpoint = "new"
+	_, skip, err = BuildUpdatedSpec(&WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]ScalingGroupSpec{"nexus": nexus}}, &UpdateWorkerControllerInstanceRequest{
+		UpsertScalingGroups: map[string]ScalingGroupSpecUpdate{"nexus": {Spec: moved, UpdateMask: []string{"provider.nexus_endpoint"}}},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, skip, "a nexus provider's endpoint is the provider, so a new one is validated")
 }
 
 func TestCloneCopiesRegionIds(t *testing.T) {
