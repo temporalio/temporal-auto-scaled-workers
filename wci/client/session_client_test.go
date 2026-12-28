@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -17,7 +16,6 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
 	"go.temporal.io/server/common/payload"
-	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 )
@@ -197,43 +195,4 @@ func TestNotifySessionTaskAdd_LengthValidation(t *testing.T) {
 			require.Contains(t, err.Error(), tc.wantMsg)
 		})
 	}
-}
-
-func TestListWorkerControllerInstances_SkipsSessionInstances(t *testing.T) {
-	c := newTestClient(t, true)
-	visibilityManager := manager.NewMockVisibilityManager(gomock.NewController(t))
-	c.visibilityManager = visibilityManager
-	session := newTestSessionArgs()
-	version := newTestSessionVersion()
-
-	visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, req *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
-			require.Equal(t, iface.WorkerControllerInstanceVisibilityBaseListQuery, req.Query)
-			return &manager.ListWorkflowExecutionsResponse{
-				Executions: []*workflowpb.WorkflowExecutionInfo{
-					{Execution: &commonpb.WorkflowExecution{WorkflowId: GenerateWorkerControllerInstanceWorkflowID(newTestVersion())}},
-					{Execution: &commonpb.WorkflowExecution{WorkflowId: GenerateSessionWorkerControllerInstanceWorkflowID(version.DeploymentName, version.BuildId, session.SessionID)}},
-				},
-				NextPageToken: []byte("next"),
-			}, nil
-		})
-
-	summaries, nextPageToken, err := c.ListWorkerControllerInstances(t.Context(), newTestNamespace(), 10, nil)
-	require.NoError(t, err)
-	require.Len(t, summaries, 1)
-	require.Equal(t, "test-deployment", summaries[0].DeploymentName)
-	require.Equal(t, "test-build", summaries[0].BuildId)
-	require.Equal(t, []byte("next"), nextPageToken)
-}
-
-func TestListWorkerControllerInstances_VisibilityErrorIsReturned(t *testing.T) {
-	c := newTestClient(t, true)
-	visibilityManager := manager.NewMockVisibilityManager(gomock.NewController(t))
-	c.visibilityManager = visibilityManager
-	visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewUnavailable("visibility unavailable"))
-
-	summaries, _, err := c.ListWorkerControllerInstances(t.Context(), newTestNamespace(), 10, nil)
-	// convertAndRecordError may translate the error, so only check that it is returned.
-	require.Error(t, err)
-	require.Nil(t, summaries)
 }

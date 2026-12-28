@@ -58,6 +58,8 @@ const (
 	ComputeProviderTypeModalFunction ComputeProviderType = "modal-function"
 	ComputeProviderTypeTestInvoke    ComputeProviderType = "test-invoke"
 	ComputeProviderTypeTestWorkerSet ComputeProviderType = "test-worker-set"
+	// The customer's Nexus endpoint runs the compute operations; CHASM only.
+	ComputeProviderTypeNexus ComputeProviderType = "nexus"
 
 	ScalingAlgorithmNoSync    ScalingAlgorithmType = "no-sync"
 	ScalingAlgorithmRateBased ScalingAlgorithmType = "rate-based"
@@ -73,6 +75,7 @@ var validComputeProviderTypes = map[string]ComputeProviderType{
 	string(ComputeProviderTypeModalFunction): ComputeProviderTypeModalFunction,
 	string(ComputeProviderTypeTestInvoke):    ComputeProviderTypeTestInvoke,
 	string(ComputeProviderTypeTestWorkerSet): ComputeProviderTypeTestWorkerSet,
+	string(ComputeProviderTypeNexus):         ComputeProviderTypeNexus,
 }
 
 var validScalingAlgorithmTypes = map[string]ScalingAlgorithmType{
@@ -221,6 +224,15 @@ func (c *WorkerControllerInstanceSpec) Validate() error {
 		}
 		if !ValidComputeProviderType(string(v.Compute.ProviderType)) {
 			return serviceerror.NewInvalidArgumentf("entry %s: invalid compute provider type '%s'", k, v.Compute.ProviderType)
+		}
+		if v.Compute.ProviderType == ComputeProviderTypeNexus {
+			if v.Compute.NexusEndpoint == "" {
+				return serviceerror.NewInvalidArgumentf("entry %s: compute provider type '%s' needs a nexus endpoint", k, v.Compute.ProviderType)
+			}
+			// The handler's launch strategy is unknown, so there is no default algorithm.
+			if v.Scaling == nil {
+				return serviceerror.NewInvalidArgumentf("entry %s: compute provider type '%s' needs a scaling algorithm", k, v.Compute.ProviderType)
+			}
 		}
 		if v.Scaling != nil {
 			if !ValidScalingAlgorithmType(string(v.Scaling.ScalingAlgorithm)) {

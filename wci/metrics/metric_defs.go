@@ -11,6 +11,12 @@ var (
 	TaskMatchErrorCount = metrics.NewCounterDef(
 		"worker_controller_instance_task_match_error_count",
 		metrics.WithDescription("The number of task match events that encountered errors during processing."))
+	ClientRequests = metrics.NewCounterDef(
+		"worker_controller_client_requests",
+		metrics.WithDescription("Client requests by operation and the backend that served them."))
+	CHASMMigrationCount = metrics.NewCounterDef(
+		"worker_controller_instance_chasm_migration_count",
+		metrics.WithDescription("Workflow-to-CHASM migration attempts by outcome."))
 	WorkflowBusyCount = metrics.NewCounterDef(
 		"worker_controller_instance_workflow_busy_count",
 		metrics.WithDescription("The number of task match events dropped because the worker controller instance workflow was busy."))
@@ -89,9 +95,18 @@ const (
 	ErrorTypeTagName           = metrics.ErrorTypeTagName
 	ScaleUpTriggerTagName      = "scale_up_trigger"
 	SkipReasonTagName          = "skip_reason"
+	MigrationOutcomeTagName    = "migration_outcome"
 	ActivityErrorTypeTagName   = "activity_error_type"
 	PathTagName                = "path"
 	SessionTagName             = "session"
+	// BackendTagName marks CHASM-served emissions when workercontroller.metrics.tags enables it; workflow emissions omit it.
+	BackendTagName = "backend"
+	// ComputePathTagName marks where a CHASM compute call ran: in history, on the WCI process, or on the
+	// customer's Nexus endpoint.
+	ComputePathTagName   = "compute_path"
+	ComputePathInProcess = "in_process"
+	ComputePathRemote    = "remote"
+	ComputePathNexus     = "nexus"
 )
 
 // ComputeProviderNone is the sentinel compute_provider tag value used when a
@@ -165,6 +180,8 @@ const (
 	SkippedReasonNoSourceRequest        SkippedReason = "no_source_request"
 	SkippedReasonTaskTypeMismatch       SkippedReason = "task_type_mismatch"
 	SkippedReasonQueueFull              SkippedReason = "queue_full"
+	// SkippedReasonMigrating: a deferred decision while the WCI hands over to CHASM.
+	SkippedReasonMigrating SkippedReason = "migrating"
 	// SkippedReasonNone is the sentinel used when a metric's fixed tag schema requires the
 	// skip_reason tag on a non-skip path.
 	SkippedReasonNone SkippedReason = "none"

@@ -20,6 +20,13 @@ var Module = fx.Options(
 )
 
 type (
+	// chasmBackendIn is optional so ASW-only builds (cmd/worker, integration tests) route workflow-only.
+	chasmBackendIn struct {
+		fx.In
+
+		ChasmBackend ChasmBackend `optional:"true"`
+	}
+
 	fxOut struct {
 		fx.Out
 
@@ -37,8 +44,9 @@ func ClientProvider(
 	metricsHandler metrics.Handler,
 	namespaceRegistry namespace.Registry,
 	clusterMetadata cluster.Metadata,
+	chasm chasmBackendIn,
 ) fxOut {
-	client := &clientImpl{
+	client := &workflowClient{
 		logger:                       logger,
 		controllerTaskQueueName:      primitives.PerNSWorkerTaskQueue,
 		historyClient:                historyClient,
@@ -50,14 +58,19 @@ func ClientProvider(
 		testHooks:                    testHooks,
 		metricsHandler:               metricsHandler,
 	}
+	var routed Client = client
+	if chasm.ChasmBackend != nil {
+		client.chasm = chasm.ChasmBackend
+		routed = newRoutingClient(client, chasm.ChasmBackend, dc, metricsHandler, logger)
+	}
 	taskHookFactory := &taskHookFactoryImpl{
 		logger:          logger,
-		client:          client,
+		client:          routed,
 		dc:              dc,
 		metricsHandler:  metricsHandler,
 		nsRegistry:      namespaceRegistry,
 		clusterMetadata: clusterMetadata,
 	}
 
-	return fxOut{Client: client, TaskHookFactory: taskHookFactory}
+	return fxOut{Client: routed, TaskHookFactory: taskHookFactory}
 }
