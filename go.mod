@@ -17,9 +17,9 @@ require (
 	github.com/modal-labs/modal-client/go v0.11.2
 	github.com/pkg/errors v0.9.1
 	github.com/stretchr/testify v1.12.1
-	go.temporal.io/api v1.64.6-0.20261210223111-92be189c46a6
-	go.temporal.io/sdk v1.49.0
-	go.temporal.io/server v1.29.0-135.0.0.20261214004814-cebebbd74b2f
+	go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f
+	go.temporal.io/sdk v1.53.0
+	go.temporal.io/server v1.29.0-135.0.0.20261229082134-2b5603205024
 	go.uber.org/fx v1.24.0
 	go.uber.org/mock v0.6.0
 	golang.org/x/oauth2 v0.36.0
@@ -136,7 +136,7 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/nexus-rpc/nexus-proto-annotations v0.1.0 // indirect
-	github.com/nexus-rpc/sdk-go v0.7.0 // indirect
+	github.com/nexus-rpc/sdk-go v0.8.0 // indirect
 	github.com/olivere/elastic/v7 v7.0.32 // indirect
 	github.com/opentracing/opentracing-go v1.2.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.4 // indirect
@@ -181,7 +181,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
-	go.temporal.io/testx v0.0.0-20261212171719-00b669b8c2b0 // indirect
+	go.temporal.io/testx v0.0.0-20261222184754-b56f78e9bffe // indirect
 	go.uber.org/atomic v1.11.0 // indirect
 	go.uber.org/dig v1.19.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
