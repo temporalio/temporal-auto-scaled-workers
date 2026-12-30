@@ -17,6 +17,15 @@ const (
 	ErrWorkerControllerInstanceNotFound = "no Worker Controller Instance found for Worker Deployment with name '%s' %s"
 )
 
+// ChasmBackend maps CHASM errors onto these, so ASW never imports chasm/lib/workercontroller.
+var (
+	ErrInstanceClosed              = errors.New("worker controller instance migrated away or deleted")
+	ErrProviderNotSupportedOnCHASM = errors.New("compute provider not supported on CHASM")
+	ErrMigrationPending            = errors.New("worker controller instance is migrating between backends")
+	// ErrMigrationAborted: the migration target expired, was aborted, or never existed.
+	ErrMigrationAborted = errors.New("worker controller instance migration was aborted")
+)
+
 func isFailedPreconditionOrNotFound(err error) bool {
 	var failedPreconditionError *serviceerror.FailedPrecondition
 	var notFound *serviceerror.NotFound

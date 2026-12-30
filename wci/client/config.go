@@ -55,6 +55,13 @@ var (
 		100,
 		`WorkerControllerMaxInstances represents the maximum number of worker controller instances that can be registered in a single namespace`,
 	)
+	WorkerControllerComputeTaskQueue = dynamicconfig.NewGlobalStringSetting(
+		"workercontroller.computeTaskQueue",
+		"temporal-sys-compute-tq",
+		`WorkerControllerComputeTaskQueue is the system-namespace queue history sends remote compute calls to, and the
+WCI process polls. Cloud sets temporal-sys-worker-controller-compute, so the worker service's own poller (on the
+default) gets none of them. History and the WCI process must agree; workers read it at start.`,
+	)
 	WorkerControllerInstanceWorkflowVersion = dynamicconfig.NewNamespaceIntSetting(
 		"workercontroller.instanceWorkflowVersion",
 		4,
@@ -138,9 +145,54 @@ var (
 		int(ModalClientIdleTimeoutDefault/time.Second),
 		`WorkerControllerModalClientIdleTimeoutSeconds is how long WCI keeps an unused Modal connection open. Values of 0 or less use the default.`,
 	)
+	WorkerControllerCHASMCreationEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.enableChasmCreation",
+		false,
+		`WorkerControllerCHASMCreationEnabled creates new WCIs as CHASM executions.`,
+	)
+	WorkerControllerCHASMCreationRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
+		"workercontroller.chasmCreationRolloutPercent",
+		0,
+		`WorkerControllerCHASMCreationRolloutPercent limits CHASM creation to this percent of deployment versions.`,
+	)
+	WorkerControllerCHASMRoutingEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.enableChasmRouting",
+		false,
+		`WorkerControllerCHASMRoutingEnabled makes clients try the CHASM backend first, falling back to the workflow. Creation and migration also require it. Migrate WCIs back to the workflow before turning it off, or CHASM WCIs become unreachable.`,
+	)
+	WorkerControllerMetricTags = dynamicconfig.NewGlobalTypedSetting(
+		"workercontroller.metrics.tags",
+		MetricTagConfig{},
+		`WorkerControllerMetricTags controls optional WCI metric tags. IncludeBackendTag adds backend=chasm to CHASM emissions and the served backend to the client's request count; workflow emissions never carry it. Turn it on while a migration runs, for rollout dashboards and CHASM-only alerts.`,
+	)
+	WorkerControllerCHASMMigrationEnabled = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.enableChasmMigration",
+		false,
+		`WorkerControllerCHASMMigrationEnabled migrates running workflow-backed WCIs to CHASM.`,
+	)
+	WorkerControllerCHASMMigrationManualOnly = dynamicconfig.NewNamespaceBoolSetting(
+		"workercontroller.chasmMigrationManualOnly",
+		false,
+		`WorkerControllerCHASMMigrationManualOnly turns automatic workflow → CHASM migration off whatever enableChasmMigration and chasmMigrationRolloutPercent say; operator-requested migrations (tdbg worker-controller migrate-to-chasm) still run.`,
+	)
+	WorkerControllerCHASMMigrationPendingTTL = dynamicconfig.NewGlobalDurationSetting(
+		"workercontroller.migrationActivationTimeout",
+		2*time.Minute,
+		`WorkerControllerCHASMMigrationPendingTTL is how long a migration target waits, inert, for the source to activate it before aborting itself. It bounds how long a handover freezes updates and deletes, which callers retry for about 5 minutes; keep it well below that. A shorter value only aborts more slow handovers, which retry later.`,
+	)
+	WorkerControllerCHASMMigrationRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
+		"workercontroller.chasmMigrationRolloutPercent",
+		0,
+		`WorkerControllerCHASMMigrationRolloutPercent limits migration to this percent of deployment versions.`,
+	)
 	WorkerControllerPeriodicValidationIntervalSeconds = dynamicconfig.NewGlobalIntSetting(
 		"workercontroller.periodic_validation_interval_s",
 		int((6 * time.Hour).Seconds()), // 21600
 		`WorkerControllerPeriodicValidationIntervalSeconds controls the interval between periodic spec validation checks in seconds.`,
 	)
 )
+
+// MetricTagConfig is the value of workercontroller.metrics.tags.
+type MetricTagConfig struct {
+	IncludeBackendTag bool
+}
