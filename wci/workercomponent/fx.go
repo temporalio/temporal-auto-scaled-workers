@@ -4,6 +4,7 @@ import (
 	"go.uber.org/fx"
 
 	"go.temporal.io/auto-scaled-workers/wci/client"
+	instancewf "go.temporal.io/auto-scaled-workers/wci/workflow"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
@@ -15,9 +16,10 @@ type (
 	componentDeps struct {
 		fx.In
 		ClientFactory     sdk.ClientFactory
-		StaticConfig      *client.StaticConfig `optional:"true"`
-		ClusterMetadata   cluster.Metadata     `optional:"true"`
-		NamespaceRegistry namespace.Registry   `optional:"true"`
+		StaticConfig      *client.StaticConfig       `optional:"true"`
+		ClusterMetadata   cluster.Metadata           `optional:"true"`
+		NamespaceRegistry namespace.Registry         `optional:"true"`
+		MigrationClient   instancewf.MigrationClient `optional:"true"`
 	}
 
 	fxResult struct {
@@ -35,6 +37,6 @@ func NewResult(
 	params componentDeps,
 ) fxResult {
 	return fxResult{
-		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig, params.ClusterMetadata, params.NamespaceRegistry),
+		Component: NewWCIPerNSWorkerComponent(dc, params.ClientFactory, params.StaticConfig, params.ClusterMetadata, params.NamespaceRegistry, params.MigrationClient),
 	}
 }

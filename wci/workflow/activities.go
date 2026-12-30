@@ -53,6 +53,7 @@ type (
 		staticConfig          *client.StaticConfig
 		clusterMetadata       cluster.Metadata
 		nsRegistry            namespace.Registry
+		migrationClient       MigrationClient // nil without CHASM
 	}
 
 	// RequestContext aliases the compute-provider request context so activity
@@ -187,6 +188,7 @@ func NewActivities(
 	staticConfig *client.StaticConfig,
 	clusterMetadata cluster.Metadata,
 	nsRegistry namespace.Registry,
+	migrationClient MigrationClient,
 ) *Activities {
 	return &Activities{
 		dc:                    dc,
@@ -195,6 +197,7 @@ func NewActivities(
 		staticConfig:          staticConfig,
 		clusterMetadata:       clusterMetadata,
 		nsRegistry:            nsRegistry,
+		migrationClient:       migrationClient,
 	}
 }
 
@@ -210,6 +213,7 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 	}
 
 	logger := activity.GetLogger(ctx)
+	ctx = scalingalgorithm.WithLogger(ctx, logger)
 	metricsHandler := metricsHandler(ctx, req.RequestContext, wcimetrics.ActivityTypeValidateSpec, noComputeProvider)
 	_, _, recordSuccess := newActivityRecorders(metricsHandler)
 
@@ -262,7 +266,7 @@ func (a *Activities) ValidateSpec(ctx context.Context, req *ValidateSpecRequest)
 		}
 
 		if entry.Scaling != nil {
-			scalingAlgo, err := scalingalgorithm.GetScalingAlgorithm(timeoutCtx, entry.Scaling.ScalingAlgorithm, a.dc)
+			scalingAlgo, err := scalingalgorithm.GetScalingAlgorithm(timeoutCtx, entry.Scaling.ScalingAlgorithm, client.WorkerControllerEnabledScalingAlgorithms.Get(a.dc)())
 			if err != nil {
 				recordError(wcimetrics.ErrorTypeAlgorithmFailed)
 				return nil, temporal.NewApplicationErrorWithCause(fmt.Sprintf("%s: %s", key, err.Error()), "InvalidArgument", err)
@@ -388,6 +392,7 @@ func (a *Activities) InvokeWorkersToRegisterTaskQueues(ctx context.Context, req 
 	}
 
 	logger := activity.GetLogger(ctx)
+	ctx = scalingalgorithm.WithLogger(ctx, logger)
 	metricsHandler := metricsHandler(ctx, req.RequestContext, wcimetrics.ActivityTypeInvokeWorkersToRegisterTaskQueues, noComputeProvider)
 	recordError, _, recordSuccess := newActivityRecorders(metricsHandler)
 
@@ -532,7 +537,7 @@ func (a *Activities) InvokeWorker(ctx context.Context, req *InvokeWorkerActivity
 	timeoutCtx, cancel := context.WithTimeout(ctx, startNewWorkerInstanceTimeout)
 	defer cancel()
 	if err := provider.InvokeWorker(timeoutCtx, req.RequestContext, config); err != nil {
-		recordError(computeProviderErrorType(err))
+		recordError(wcimetrics.ComputeProviderErrorType(err))
 		return temporal.NewApplicationErrorWithCause(err.Error(), "InvokeWorkerFailed", err)
 	}
 
@@ -570,7 +575,7 @@ func (a *Activities) UpdateWorkerSetSize(ctx context.Context, req *UpdateWorkerS
 	timeoutCtx, cancel := context.WithTimeout(ctx, updateWorkerSetSizeTimeout)
 	defer cancel()
 	if err := provider.UpdateWorkerSetSize(timeoutCtx, req.RequestContext, config, req.UpdatedSize); err != nil {
-		recordError(computeProviderErrorType(err))
+		recordError(wcimetrics.ComputeProviderErrorType(err))
 		return temporal.NewApplicationErrorWithCause(err.Error(), "UpdateWorkerSetSizeFailed", err)
 	}
 
@@ -580,6 +585,7 @@ func (a *Activities) UpdateWorkerSetSize(ctx context.Context, req *UpdateWorkerS
 
 func (a *Activities) HandleDeferredScalingDecision(ctx context.Context, req HandleDeferredScalingDecisionActivityRequest) (*HandleDeferredScalingDecisionActivityResponse, error) {
 	logger := activity.GetLogger(ctx)
+	ctx = scalingalgorithm.WithLogger(ctx, logger)
 	metricsHandler := metricsHandler(ctx, req.RequestContext, wcimetrics.ActivityTypeHandleDeferredScalingDecision, req.ScalingGroupSpec.Compute.ProviderType)
 	recordError, recordSkipped, recordSuccess := newActivityRecorders(metricsHandler)
 
@@ -646,6 +652,7 @@ func (a *Activities) HandleDeferredScalingDecision(ctx context.Context, req Hand
 
 func (a *Activities) HandleTaskAddSignal(ctx context.Context, req HandleTaskAddSignalActivityRequest) (*HandleTaskAddSignalActivityResponse, error) {
 	logger := activity.GetLogger(ctx)
+	ctx = scalingalgorithm.WithLogger(ctx, logger)
 	updatedScalingStatus := req.ScalingStatus
 	if updatedScalingStatus == nil {
 		updatedScalingStatus = map[string]iface.ScalingAlgorithmStatus{}
@@ -720,6 +727,7 @@ func (a *Activities) PullStats(ctx context.Context, req *PullStatsActivityReques
 	}
 
 	logger := activity.GetLogger(ctx)
+	ctx = scalingalgorithm.WithLogger(ctx, logger)
 	metricsHandler := metricsHandler(ctx, req.RequestContext, wcimetrics.ActivityTypePullStats, noComputeProvider)
 	recordError, recordSkipped, recordSuccess := newActivityRecorders(metricsHandler)
 
@@ -859,34 +867,6 @@ func (a *Activities) getScalingAlgorithmAndConfig(ctx context.Context, entry ifa
 		}
 	}
 	return scalingAlgo, scalingConfig, nil
-}
-
-// computeProviderErrorType maps a compute provider's failure classification onto an
-// error_type tag value. Providers classify their own SDK's errors; the metrics
-// vocabulary stays out of the compute provider package.
-func computeProviderErrorType(err error) wcimetrics.ErrorType {
-	var pErr *computeprovider.ProviderError
-	if !stderrors.As(err, &pErr) {
-		return wcimetrics.ErrorTypeComputeProviderFailed
-	}
-	switch pErr.Class {
-	case computeprovider.FailureRejected:
-		return wcimetrics.ErrorTypeComputeProviderRejected
-	case computeprovider.FailureNotFound:
-		return wcimetrics.ErrorTypeComputeProviderRejectedNotFound
-	case computeprovider.FailureAccessDenied:
-		return wcimetrics.ErrorTypeComputeProviderRejectedAccessDenied
-	case computeprovider.FailureUnavailable:
-		return wcimetrics.ErrorTypeComputeProviderServiceUnavailable
-	case computeprovider.FailureThrottled:
-		return wcimetrics.ErrorTypeComputeProviderThrottled
-	case computeprovider.FailureConflict:
-		return wcimetrics.ErrorTypeComputeProviderConflict
-	case computeprovider.FailureInternal:
-		return wcimetrics.ErrorTypeComputeProviderInternal
-	default:
-		return wcimetrics.ErrorTypeComputeProviderFailed
-	}
 }
 
 // newActivityRecorders returns three closures that increment the Activities counter

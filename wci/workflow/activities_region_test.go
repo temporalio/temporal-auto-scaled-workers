@@ -48,7 +48,7 @@ func runHandleTaskAddSignal(t *testing.T, regionID string, req HandleTaskAddSign
 		currentDeferredScalingDecisionTestAlgorithm = nil
 	})
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: regionID}, nil, nil)
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: regionID}, nil, nil, nil)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(activities.HandleTaskAddSignal)
@@ -63,7 +63,7 @@ func runHandleTaskAddSignal(t *testing.T, regionID string, req HandleTaskAddSign
 func runInvokeWorkersToRegisterTaskQueuesInRegion(t *testing.T, fake *fakeWorkflowServiceClient, spec iface.WorkerControllerInstanceSpec, scalingStatus map[string]iface.ScalingAlgorithmStatus, regionID string) *InvokeWorkersToRegisterTaskQueuesResponse {
 	t.Helper()
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, "active")
-	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, &client.StaticConfig{RegionID: regionID}, nil, nil)
+	activities := NewActivities(ns, NewTestDynamicConfigCollection(), fake, &client.StaticConfig{RegionID: regionID}, nil, nil, nil)
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -295,7 +295,7 @@ func TestHandleNoSyncMatchSignalForwardsEffectiveTaskTypesToDeferredDecision(t *
 		currentDeferredScalingDecisionTestAlgorithm = nil
 	})
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil)
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil, nil)
 	event := newTestSignalTaskAddEvent()
 	event.TaskQueueType = enumspb.TASK_QUEUE_TYPE_ACTIVITY
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
@@ -350,7 +350,7 @@ func TestHandleNoSyncMatchSignalProcessesDeferredDecisionForTaskAddResultWithout
 	scalingConfigPayload, err := sdk.PreferProtoDataConverter.ToPayload(iface.ScalingAlgorithmConfig{})
 	require.NoError(t, err)
 
-	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil)
+	activities := NewActivities(nil, nil, nil, &client.StaticConfig{RegionID: testRegionEast}, nil, nil, nil)
 	args := &iface.WorkerControllerInstanceWorkflowArgs{
 		NamespaceName:  "test-namespace",
 		DeploymentName: "test-deployment",
@@ -442,7 +442,7 @@ func runPullStatsInRegion(t *testing.T, spec *iface.WorkerControllerInstanceSpec
 	t.Cleanup(func() {
 		currentRecordMetricsPollAlgorithm = nil
 	})
-	activities := NewActivities(ns, dc, fake, &client.StaticConfig{RegionID: regionID}, nil, nil)
+	activities := NewActivities(ns, dc, fake, &client.StaticConfig{RegionID: regionID}, nil, nil, nil)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(activities.PullStats)
@@ -552,7 +552,7 @@ func TestValidateSpecRejectsRegionIdsWithoutRegionID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			group := rateBasedWorkerSetGroup(t, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
 			group.RegionIds = tc.groupRegionIDs
-			activities := NewActivities(ns, NewTestDynamicConfigCollection(), nil, &client.StaticConfig{RegionID: tc.wciRegionID}, nil, nil)
+			activities := NewActivities(ns, NewTestDynamicConfigCollection(), nil, &client.StaticConfig{RegionID: tc.wciRegionID}, nil, nil, nil)
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestActivityEnvironment()
 			env.RegisterActivity(activities.ValidateSpec)
@@ -790,7 +790,7 @@ func TestComputeConfigFindings(t *testing.T) {
 				newTestNamespace(t, tc.clusters...), nil, nil,
 				&client.StaticConfig{RegionID: tc.regionID, ClusterRegionIDTag: clusterRegionIDTag},
 				newTestClusterMetadata(t, tc.clusters[0], tc.cellRegions),
-				nil,
+				nil, nil,
 			)
 			got := a.specFindings(testLogger(), &iface.WorkerControllerInstanceSpec{ScalingGroupSpecs: tc.groups}, testValidationTime)
 
@@ -826,11 +826,11 @@ func TestComputeConfigFindingsRereadsNamespace(t *testing.T) {
 	cells := map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}
 
 	stale := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
-		newTestClusterMetadata(t, cellEast, cells), nil)
+		newTestClusterMetadata(t, cellEast, cells), nil, nil)
 	require.Empty(t, stale.specFindings(testLogger(), spec, testValidationTime), "the startup namespace has one cell, so nothing is uncovered")
 
 	fresh := NewActivities(atStartup, nil, nil, &client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
-		newTestClusterMetadata(t, cellEast, cells), registry)
+		newTestClusterMetadata(t, cellEast, cells), registry, nil)
 	got := fresh.specFindings(testLogger(), spec, testValidationTime)
 	require.Len(t, got, 1)
 	require.Contains(t, got[0].Message, "regionId "+testRegionWest+": the namespace has a replica there")
@@ -871,7 +871,7 @@ func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
 				newTestNamespace(t, tc.clusters...), nil, nil,
 				&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
 				newTestCloudMetadata(t, tc.clusters[0], tc.cellClouds),
-				nil,
+				nil, nil,
 			)
 			assert.Equal(t, tc.want, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), tc.provider))
 		})
@@ -881,7 +881,7 @@ func TestIsProviderEnabledAcrossNamespaceClusters(t *testing.T) {
 func TestIsProviderEnabledAcrossNamespaceClustersRejectsAnUnreadableNamespace(t *testing.T) {
 	a := NewActivities(nil, nil, nil,
 		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
-		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws"}), nil)
+		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws"}), nil, nil)
 	assert.False(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
 }
 
@@ -890,7 +890,7 @@ func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutConfiguredClouds(t 
 		newTestNamespace(t, cellEast, cellCentral), nil, nil,
 		&client.StaticConfig{RegionID: testRegionEast, ClusterCloudTag: clusterCloudTag},
 		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
-		nil,
+		nil, nil,
 	)
 	assert.True(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
 }
@@ -900,7 +900,7 @@ func TestIsProviderEnabledAcrossNamespaceClustersSkipsWithoutAClusterCloudTagNam
 		newTestNamespace(t, cellEast, cellCentral), nil, nil,
 		&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds},
 		newTestCloudMetadata(t, cellEast, map[string]string{cellEast: "aws", cellCentral: "gcp"}),
-		nil,
+		nil, nil,
 	)
 	assert.True(t, a.isProviderEnabledAcrossNamespaceClusters(testLogger(), iface.ComputeProviderTypeAWSLambda))
 }
@@ -918,7 +918,7 @@ func TestValidateSpecRejectsProviderNotEnabledAcrossClusters(t *testing.T) {
 			}, log.NewNoopLogger()), nil,
 			&client.StaticConfig{RegionID: testRegionEast, EnabledCloudsPerComputeProvider: testEnabledClouds, ClusterCloudTag: clusterCloudTag},
 			newTestCloudMetadata(t, cellEast, cellClouds),
-			nil,
+			nil, nil,
 		)
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestActivityEnvironment()
@@ -982,7 +982,7 @@ func TestValidateSpecReportsSpecFindings(t *testing.T) {
 		newTestNamespace(t, cellEast, cellWest), NewTestDynamicConfigCollection(), nil,
 		&client.StaticConfig{RegionID: testRegionEast, ClusterRegionIDTag: clusterRegionIDTag},
 		newTestClusterMetadata(t, cellEast, map[string]string{cellEast: testRegionEast, cellWest: testRegionWest}),
-		nil,
+		nil, nil,
 	)
 
 	var suite testsuite.WorkflowTestSuite
