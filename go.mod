@@ -15,6 +15,7 @@ require (
 	github.com/aws/smithy-go v1.27.6
 	github.com/google/uuid v1.6.0
 	github.com/modal-labs/modal-client/go v0.11.2
+	github.com/nexus-rpc/sdk-go v0.8.0
 	github.com/pkg/errors v0.9.1
 	github.com/stretchr/testify v1.12.1
 	go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f
@@ -136,7 +137,6 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/nexus-rpc/nexus-proto-annotations v0.1.0 // indirect
-	github.com/nexus-rpc/sdk-go v0.8.0 // indirect
 	github.com/olivere/elastic/v7 v7.0.32 // indirect
 	github.com/opentracing/opentracing-go v1.2.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.4 // indirect
