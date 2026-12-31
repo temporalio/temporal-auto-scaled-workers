@@ -118,7 +118,8 @@ func (c *clientCache) maybeSweep(now int64, idleTimeout time.Duration) {
 	cutoff := now - int64(idleTimeout)
 	c.entries.Range(func(key, v any) bool {
 		e := v.(*clientEntry)
-		// Skip an entry being connected rather than wait on it.
+		// mu stops a concurrent connect installing a client in this entry after it is removed, where
+		// nothing would close it. An entry mid-connect is skipped rather than waited on.
 		if e.lastUsed.Load() > cutoff || !e.mu.TryLock() {
 			return true
 		}
