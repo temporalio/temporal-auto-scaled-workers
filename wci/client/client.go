@@ -637,13 +637,15 @@ func (d *clientImpl) checkInstanceCount(ctx context.Context, namespaceEntry *nam
 			return err
 		}
 		limit := d.maxWorkerControllerInstances(namespaceEntry.Name().String())
-
 		// Recorded before the limit check so rejected creations still report how full the namespace is.
 		nsTag := metrics.NamespaceTag(namespaceEntry.Name().String())
 		wcimetrics.NamespaceInstanceCount.With(d.metricsHandler).Record(float64(count), nsTag)
 		wcimetrics.NamespaceInstanceLimit.With(d.metricsHandler).Record(float64(limit), nsTag)
+		wcimetrics.Instances.With(d.metricsHandler).Record(float64(count), nsTag)
+		wcimetrics.MaxInstances.With(d.metricsHandler).Record(float64(limit), nsTag)
 
 		if count >= int64(limit) {
+			wcimetrics.InstanceLimitExceeded.With(d.metricsHandler).Record(1, nsTag)
 			return &serviceerror.ResourceExhausted{
 				Message: fmt.Sprintf("reached maximum worker controller instances in namespace (%d)", limit),
 				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
