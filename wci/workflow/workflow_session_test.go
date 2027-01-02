@@ -76,6 +76,12 @@ type sessionTestEnv struct {
 	refreshErr  error
 	refreshes   []time.Duration
 	start       time.Time
+
+	// pullStats is what the mocked PullStats returns; pullStatsReqs and pullStatsAt record
+	// each call and when it ran, relative to start.
+	pullStats     func(*PullStatsActivityRequest) (*PullStatsActivityResponse, error)
+	pullStatsReqs []PullStatsActivityRequest
+	pullStatsAt   []time.Duration
 }
 
 func newSessionTestEnv(t *testing.T, workflowVersion WorkerControllerInstanceWorkflowVersion, enabled bool) *sessionTestEnv {
@@ -145,8 +151,17 @@ func newSessionTestEnv(t *testing.T, workflowVersion WorkerControllerInstanceWor
 			}
 			return &RefreshSessionSpecResponse{Spec: newTestInvokeSpec()}, nil
 		}).Maybe()
+	h.env.OnActivity(h.activities.PullStats, mock.Anything, mock.Anything).
+		Return(func(_ context.Context, req *PullStatsActivityRequest) (*PullStatsActivityResponse, error) {
+			h.calls = append(h.calls, "pull-stats")
+			h.pullStatsReqs = append(h.pullStatsReqs, *req)
+			h.pullStatsAt = append(h.pullStatsAt, h.elapsed())
+			if h.pullStats != nil {
+				return h.pullStats(req)
+			}
+			return nil, nil
+		}).Maybe()
 	for name, fn := range map[string]any{
-		"pull-stats":     h.activities.PullStats,
 		"validate-spec":  h.activities.ValidateSpec,
 		"register":       h.activities.InvokeWorkersToRegisterTaskQueues,
 		"worker-set":     h.activities.UpdateWorkerSetSize,

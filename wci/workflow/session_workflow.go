@@ -135,6 +135,36 @@ func (d *WorkflowRunner) recordedSessionIdleTimeout(ctx workflow.Context) time.D
 	return DefaultSessionIdleTimeout
 }
 
+func (d *WorkflowRunner) sessionQueue() string {
+	if !d.IsSession() {
+		return ""
+	}
+	return d.Session.SessionQueue
+}
+
+func (d *WorkflowRunner) sessionNormalQueue() string {
+	if !d.IsSession() {
+		return ""
+	}
+	return d.Session.SessionNormalQueue
+}
+
+// sessionPollingEnabled reports whether this run arms the metrics poll timer. Version WCIs
+// always poll. Session WCIs poll their sticky queue, which can only be described together
+// with the session's normal queue name; session WCIs started by a hook that didn't send it
+// skip polling for the run.
+func (d *WorkflowRunner) sessionPollingEnabled() bool {
+	if !d.IsSession() {
+		return true
+	}
+	if d.Session.SessionNormalQueue == "" {
+		d.logger.Warn("Session args have no normal task queue name; not polling the session queue in this run", "session_queue", d.Session.SessionQueue)
+		d.operationMetric(wcimetrics.OperationTypePullStats).recordSkipped(wcimetrics.SkippedReasonSessionNormalQueueMissing)
+		return false
+	}
+	return true
+}
+
 // updateStateLastSignalTime records a processed no-sync task-add signal, which pushes out the
 // idle deadline. It does not set stateChanged: the time is carried in state at the next CaN.
 func (d *WorkflowRunner) updateStateLastSignalTime(ctx workflow.Context) {
