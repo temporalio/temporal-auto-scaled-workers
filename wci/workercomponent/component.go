@@ -23,11 +23,12 @@ type (
 		staticConfig     *client.StaticConfig
 		clusterMetadata  cluster.Metadata
 		nsRegistry       namespace.Registry
+		wciClient        client.Client
 	}
 )
 
-func NewWCIPerNSWorkerComponent(dc *dynamicconfig.Collection, sdkClientFactory sdk.ClientFactory, staticConfig *client.StaticConfig, clusterMetadata cluster.Metadata, nsRegistry namespace.Registry) workercommon.PerNSWorkerComponent {
-	return &workerComponent{dynamicConfig: dc, sdkClientFactory: sdkClientFactory, staticConfig: staticConfig, clusterMetadata: clusterMetadata, nsRegistry: nsRegistry}
+func NewWCIPerNSWorkerComponent(dc *dynamicconfig.Collection, sdkClientFactory sdk.ClientFactory, staticConfig *client.StaticConfig, clusterMetadata cluster.Metadata, nsRegistry namespace.Registry, wciClient client.Client) workercommon.PerNSWorkerComponent {
+	return &workerComponent{dynamicConfig: dc, sdkClientFactory: sdkClientFactory, staticConfig: staticConfig, clusterMetadata: clusterMetadata, nsRegistry: nsRegistry, wciClient: wciClient}
 }
 
 func (s *workerComponent) DedicatedWorkerOptions(ns *namespace.Namespace) *workercommon.PerNSDedicatedWorkerOptions {
@@ -42,7 +43,7 @@ func (s *workerComponent) Register(registry sdkworker.Registry, ns *namespace.Na
 		DataConverter: sdk.PreferProtoDataConverter,
 	})
 
-	activities := instancewf.NewActivities(ns, s.dynamicConfig, sdkClient.WorkflowService(), s.staticConfig, s.clusterMetadata, s.nsRegistry)
+	activities := instancewf.NewActivities(ns, s.dynamicConfig, sdkClient.WorkflowService(), s.staticConfig, s.clusterMetadata, s.nsRegistry, s.wciClient)
 	versionWorkflow := func(ctx workflow.Context, args *iface.WorkerControllerInstanceWorkflowArgs) error {
 		workflowVersionGetter := func() instancewf.WorkerControllerInstanceWorkflowVersion {
 			return instancewf.WorkerControllerInstanceWorkflowVersion(client.WorkerControllerInstanceWorkflowVersion.Get(s.dynamicConfig)(ns.Name().String()))
@@ -57,7 +58,9 @@ func (s *workerComponent) Register(registry sdkworker.Registry, ns *namespace.Na
 			sec := client.WorkerControllerPeriodicValidationIntervalSeconds.Get(s.dynamicConfig)()
 			return time.Duration(sec) * time.Second
 		}
-		return instancewf.Workflow(ctx, workflowVersionGetter, workerControllerEnabledGetter, maxVersionsGetter, validationIntervalGetter, args, activities)
+		sessionIdleTimeoutGetter := client.SessionIdleTimeoutGetter(s.dynamicConfig, ns.Name().String())
+		return instancewf.Workflow(ctx, workflowVersionGetter, workerControllerEnabledGetter, maxVersionsGetter, validationIntervalGetter, args, activities,
+			instancewf.WithSessionIdleTimeout(sessionIdleTimeoutGetter))
 	}
 	registry.RegisterWorkflowWithOptions(versionWorkflow, workflow.RegisterOptions{Name: iface.WorkerControllerInstanceWorkflowType})
 	validateWorkflow := func(ctx workflow.Context, args *iface.ValidateWorkerControllerInstanceSpecWorkflowArgs) error {
